@@ -7,6 +7,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -20,6 +21,14 @@ from . import nets
 from .env import Env, Step, orders_from_indices
 from .export import classes
 from .planes import MEMORY, encode, encode_memory, remember
+from .potential_memory import (
+    ALL_POTENTIAL_MODES,
+    DEFAULT_KAPPA,
+    classify_attack_transition,
+    encode_potential_memory,
+    update_explored,
+)
+from .role_teacher import ThreeRoleTeacher
 from .teacher import CompoundTeacher, TacticalLocalTeacher, Teacher, known
 
 STRIDE = 100_000
@@ -33,7 +42,11 @@ def build_teacher_by_name(teacher: str = "default", hill_lead: int = 6):
         return CompoundTeacher(hill_lead=hill_lead)
     if teacher == "tactical":
         return TacticalLocalTeacher(hill_lead=hill_lead)
-    raise ValueError(f"unknown teacher: {teacher!r}; expected 'default', 'compound' or 'tactical'")
+    if teacher in ("role", "three_role"):
+        return ThreeRoleTeacher(hill_lead=hill_lead)
+    raise ValueError(
+        f"unknown teacher: {teacher!r}; expected 'default', 'compound', 'tactical' or 'role'"
+    )
 
 
 # ==============================================================================
@@ -97,7 +110,12 @@ class InformationAlignmentGate:
                 f"InformationAlignmentGate rejected memory! Unauthorized memory keys: {sorted(extra)}"
             )
 
-    def label(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> tuple[np.ndarray, str]:
+    def label(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, str]:
         """Validate observation and memory, then compute teacher's corrective order.
 
         Returns:
@@ -112,13 +130,21 @@ class InformationAlignmentGate:
             return np.zeros(0, dtype=np.int64), ""
 
         water, seen = known(obs)
-        moves = self.teacher.orders(obs, water, seen, memory)
+        if isinstance(self.teacher, ThreeRoleTeacher):
+            moves = self.teacher.orders(obs, water, seen, memory, explored=explored)
+        else:
+            moves = self.teacher.orders(obs, water, seen, memory)
         order = orders_from_indices(moves, [mine_count])[0]
         return moves, order
 
-    def query(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> np.ndarray:
+    def query(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Query Teacher Oracle under strict local information alignment. Returns move indices array."""
-        moves, _ = self.label(obs, memory)
+        moves, _ = self.label(obs, memory, explored=explored)
         return moves
 
 
@@ -138,7 +164,19 @@ class StudentDriver:
         cls: str | None = None,
         channels: int | None = None,
         blocks: int | None = None,
+        potential_memory: str = "none",
+        potential_kappa: float = DEFAULT_KAPPA,
     ):
+        if potential_memory not in ALL_POTENTIAL_MODES:
+            raise ValueError(
+                f"未知 potential_memory={potential_memory!r}，期望值为 {ALL_POTENTIAL_MODES}"
+            )
+        kappa_f = float(potential_kappa)
+        if potential_memory == "inv" and (not math.isfinite(kappa_f) or kappa_f <= 0.0):
+            raise ValueError(f"inv 势能要求正的有限 potential_kappa，实际为 {potential_kappa!r}")
+        self.potential_memory = potential_memory
+        self.potential_kappa = kappa_f
+
         if device is None:
             self.device = torch.device("cpu")
         elif isinstance(device, str):
@@ -168,7 +206,12 @@ class StudentDriver:
         self.model.eval()
         self.model.memory_kind = "where"
 
-    def act(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> tuple[str, list[int]]:
+    def act(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> tuple[str, list[int]]:
         """Compute action string and action index list for a single observation.
 
         Returns:
@@ -184,7 +227,16 @@ class StudentDriver:
             b_np = encode(obs)
             board_t = torch.from_numpy(b_np).to(self.device)
 
-            mem_np = encode_memory(memory, (rows, cols))
+            if self.potential_memory == "none":
+                mem_np = encode_memory(memory, (rows, cols))
+            else:
+                mem_np = encode_potential_memory(
+                    memory,
+                    obs,
+                    explored,
+                    kind=self.potential_memory,
+                    kappa=self.potential_kappa,
+                )
             mem_t = torch.from_numpy(mem_np).to(self.device)
 
             logits, _ = self.model(board_t, mem_t)
@@ -201,6 +253,7 @@ class StudentDriver:
         self,
         step: Step,
         student_memory: dict[tuple[int, int], dict[str, Any]],
+        explored_by_seat: dict[tuple[int, int], np.ndarray] | None = None,
     ) -> tuple[list[str], list[np.ndarray]]:
         """Compute student actions across all active seats in Step.
 
@@ -218,7 +271,19 @@ class StudentDriver:
                 for idx in g.indices:
                     s = step.seats[idx]
                     mem = student_memory.get((s.ep, s.seat))
-                    mem_planes.append(encode_memory(mem, g.size))
+                    if self.potential_memory == "none":
+                        mem_planes.append(encode_memory(mem, g.size))
+                    else:
+                        exp = explored_by_seat.get((s.ep, s.seat)) if explored_by_seat is not None else None
+                        mem_planes.append(
+                            encode_potential_memory(
+                                mem,
+                                s.obs,
+                                exp,
+                                kind=self.potential_memory,
+                                kappa=self.potential_kappa,
+                            )
+                        )
 
                 board_tensor = torch.from_numpy(g.boards).to(self.device)
                 mem_tensor = torch.from_numpy(np.concatenate(mem_planes, axis=0)).to(self.device)
@@ -351,6 +416,12 @@ class StateTracker:
         self.disagree_ants: int = 0
         self.total_steps: int = 0
         self.novel_steps: int = 0
+        self.transition_steps: int = 0
+        self.transition_ants: int = 0
+        self.transition_disagree_ants: int = 0
+        self.onset_steps: int = 0
+        self.onset_ants: int = 0
+        self.onset_disagree_ants: int = 0
 
         self.confusion_matrix: list[list[int]] = [[0] * 5 for _ in range(5)]
 
@@ -367,6 +438,26 @@ class StateTracker:
         return (self.disagree_ants / max(self.total_ants, 1)) if self.total_ants > 0 else 0.0
 
     @property
+    def overall_agreement(self) -> float:
+        return ((self.total_ants - self.disagree_ants) / self.total_ants) if self.total_ants > 0 else 0.0
+
+    @property
+    def attack_transition_agreement(self) -> float:
+        return (
+            (self.transition_ants - self.transition_disagree_ants) / self.transition_ants
+            if self.transition_ants > 0
+            else 0.0
+        )
+
+    @property
+    def onset_agreement(self) -> float:
+        return (
+            (self.onset_ants - self.onset_disagree_ants) / self.onset_ants
+            if self.onset_ants > 0
+            else 0.0
+        )
+
+    @property
     def novel_state_ratio(self) -> float:
         return (self.novel_steps / max(self.total_steps, 1)) if self.total_steps > 0 else 0.0
 
@@ -379,11 +470,17 @@ class StateTracker:
         memory: dict[str, Any] | None,
         student_actions: list[int] | np.ndarray,
         teacher_actions: list[int] | np.ndarray,
+        is_transition: bool = False,
+        is_onset: bool = False,
     ) -> bool:
         """Records one step. Returns True if this macroscopic state signature is novel."""
         sig = self.compute_signature(obs, memory)
         self.total_steps += 1
         self.delta_signatures.add(sig)
+        if is_transition:
+            self.transition_steps += 1
+        if is_onset:
+            self.onset_steps += 1
 
         is_new = sig not in self.cumulative_signatures
         if is_new:
@@ -400,6 +497,14 @@ class StateTracker:
             self.total_ants += 1
             if s_idx != t_idx:
                 self.disagree_ants += 1
+            if is_transition:
+                self.transition_ants += 1
+                if s_idx != t_idx:
+                    self.transition_disagree_ants += 1
+            if is_onset:
+                self.onset_ants += 1
+                if s_idx != t_idx:
+                    self.onset_disagree_ants += 1
             if 0 <= t_idx < 5 and 0 <= s_idx < 5:
                 self.confusion_matrix[t_idx][s_idx] += 1
 
@@ -411,9 +516,18 @@ class StateTracker:
         memory: dict[str, Any] | None,
         student_moves: list[int] | np.ndarray,
         teacher_moves: list[int] | np.ndarray,
+        is_transition: bool = False,
+        is_onset: bool = False,
     ) -> bool:
         """Convenience alias for record_step."""
-        return self.record_step(obs, memory, student_moves, teacher_moves)
+        return self.record_step(
+            obs,
+            memory,
+            student_moves,
+            teacher_moves,
+            is_transition=is_transition,
+            is_onset=is_onset,
+        )
 
     def metrics(self) -> dict[str, Any]:
         """Returns summary dictionary of tracked metrics."""
@@ -428,6 +542,15 @@ class StateTracker:
             "total_ant_decisions": self.total_ants,
             "total_ant_disagreements": self.disagree_ants,
             "disagreement_rate": round(disagreement_rate, 4),
+            "overall_agreement": round(self.overall_agreement, 6),
+            "attack_transition_agreement": round(self.attack_transition_agreement, 6),
+            "onset_agreement": round(self.onset_agreement, 6),
+            "transition_steps": self.transition_steps,
+            "transition_ant_decisions": self.transition_ants,
+            "transition_disagreed_ants": self.transition_disagree_ants,
+            "onset_steps": self.onset_steps,
+            "onset_ant_decisions": self.onset_ants,
+            "onset_disagreed_ants": self.onset_disagree_ants,
             "total_seat_turn_steps": self.total_steps,
             "novel_state_ratio": round(novel_ratio, 4),
             "unique_signatures_delta": len(self.delta_signatures),
@@ -592,6 +715,7 @@ def rollout_iteration(
     prior_state_hashes: set[bytes] | None = None,
     opponent_drivers: list[Any] | None = None,
     teacher_type: str = "default",
+    transition_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Execute a single DAgger rollout iteration.
 
@@ -599,11 +723,16 @@ def rollout_iteration(
     Labels generated by gate under student's (O_t, M_t);
     Streams records (o, m, k, a) tuples into out_path.
     """
+    weight_val = float(transition_weight)
+    if not math.isfinite(weight_val) or weight_val <= 0.0:
+        raise ValueError(f"transition_weight 必须为正的有限数值，实际为 {transition_weight!r}")
+
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     episode_offset = k_iter * offset_stride
 
     written = 0
+    transition_rows = 0
     episodes = 0
     scores: list[int] = []
     reasons: dict[str, int] = {}
@@ -613,6 +742,7 @@ def rollout_iteration(
     iteration_unique_states: set[bytes] = set()
     novel_states: set[bytes] = set()
     use_mixed_opponents = bool(opponent_drivers)
+    need_explored = (student_driver.potential_memory != "none") or isinstance(gate.teacher, ThreeRoleTeacher)
 
     with Env(
         waves=waves,
@@ -621,7 +751,7 @@ def rollout_iteration(
         seed=seed,
         maps=maps,
     ) as env, gzip.open(out_path, "wt") as f:
-        header = {
+        header: dict[str, Any] = {
             "kind": "dagger-rollout",
             "engine_digest": env.engine_digest,
             "evaluator": env.evaluator,
@@ -637,14 +767,27 @@ def rollout_iteration(
             "dagger_iteration": k_iter,
             "episode_offset": episode_offset,
         }
+        if weight_val != 1.0:
+            header["transition_weight"] = weight_val
         f.write(json.dumps(header) + "\n")
 
         student_memory: dict[tuple[int, int], dict[str, Any]] = {}
+        explored_by_seat: dict[tuple[int, int], np.ndarray] = {}
+        prev_assault_by_seat: dict[tuple[int, int], bool] = {}
         step = env.reset()
 
         while written < seat_turns:
             # 1. 批量计算学生网络在当前各席位的候选动作
-            student_orders, student_moves = student_driver.predict_step(step, student_memory)
+            if need_explored:
+                for s in step.seats:
+                    key = (s.ep, s.seat)
+                    explored_by_seat[key] = update_explored(explored_by_seat.get(key), s.obs)
+            if student_driver.potential_memory != "none":
+                student_orders, student_moves = student_driver.predict_step(
+                    step, student_memory, explored_by_seat=explored_by_seat
+                )
+            else:
+                student_orders, student_moves = student_driver.predict_step(step, student_memory)
             step_orders = list(student_orders)
 
             # 2. 对学生控制席位通过 Gate 标注并落盘；对混合对手控制席位使用对手驱动步进环境
@@ -664,13 +807,33 @@ def rollout_iteration(
                         is_student_seat = opp_driver is student_driver
 
                 if is_student_seat:
-                    teacher_moves, teacher_order = gate.label(s.obs, M_t)
+                    prev_assault = prev_assault_by_seat.get(key, False)
+                    w, reason, assault_active = classify_attack_transition(
+                        s.obs,
+                        M_t,
+                        prev_assault_active=prev_assault,
+                        transition_weight=weight_val,
+                    )
+                    is_transition = reason != ""
+                    is_onset = ("hill_discovery" in reason) or (assault_active and (not prev_assault))
+                    prev_assault_by_seat[key] = assault_active
+
+                    teacher_moves, teacher_order = gate.label(
+                        s.obs, M_t, explored=explored_by_seat.get(key)
+                    )
 
                     if s.obs["mine"]:
                         n_ants = len(s.obs["mine"])
                         s_moves = student_moves[seat_idx]
                         if len(s_moves) == n_ants and len(teacher_moves) == n_ants:
-                            tracker.record_step(s.obs, M_t, s_moves, teacher_moves)
+                            tracker.record_step(
+                                s.obs,
+                                M_t,
+                                s_moves,
+                                teacher_moves,
+                                is_transition=is_transition,
+                                is_onset=is_onset,
+                            )
 
                         fp = hashlib.sha256(encode(s.obs).tobytes()).digest()[:8]
                         iteration_unique_states.add(fp)
@@ -678,12 +841,17 @@ def rollout_iteration(
                             novel_states.add(fp)
 
                         if written < seat_turns:
-                            row = {
+                            row: dict[str, Any] = {
                                 "o": s.obs,
                                 "k": [s.ep + episode_offset, s.seat, s.turn],
                                 "m": M_t or {},
                                 "a": teacher_order,
                             }
+                            if weight_val != 1.0:
+                                row["w"] = w
+                                row["transition_reason"] = reason
+                            if is_transition:
+                                transition_rows += 1
                             f.write(json.dumps(row, separators=(",", ":")) + "\n")
                             written += 1
 
@@ -704,6 +872,8 @@ def rollout_iteration(
                 scores.append(max(e.scores))
                 for seat in range(e.seat_count):
                     student_memory.pop((e.ep, seat), None)
+                    explored_by_seat.pop((e.ep, seat), None)
+                    prev_assault_by_seat.pop((e.ep, seat), None)
 
             if not step.seats:
                 break
@@ -712,12 +882,22 @@ def rollout_iteration(
     disagreement_rate = tracker.disagreement_rate
     novel_ratio = tracker.novel_state_ratio
 
-    stats = {
+    stats: dict[str, Any] = {
         "iteration": k_iter,
         "rows": written,
         "ant_decisions": tracker.total_ants,
         "disagreed_ants": tracker.disagree_ants,
         "disagreement_rate": round(disagreement_rate, 4),
+        "overall_agreement": round(tracker.overall_agreement, 6),
+        "attack_transition_agreement": round(tracker.attack_transition_agreement, 6),
+        "onset_agreement": round(tracker.onset_agreement, 6),
+        "transition_rows": transition_rows,
+        "transition_steps": tracker.transition_steps,
+        "transition_ant_decisions": tracker.transition_ants,
+        "transition_disagreed_ants": tracker.transition_disagree_ants,
+        "onset_steps": tracker.onset_steps,
+        "onset_ant_decisions": tracker.onset_ants,
+        "onset_disagreed_ants": tracker.onset_disagree_ants,
         "unique_states": len(tracker.delta_signatures),
         "novel_states": tracker.novel_steps,
         "novel_state_ratio": round(novel_ratio, 4),
@@ -726,8 +906,12 @@ def rollout_iteration(
         "mean_best_score": round(sum(scores) / len(scores), 2) if scores else None,
         "seconds": round(elapsed, 1),
         "rows_per_second": round(written / max(elapsed, 1e-9)),
+        "potential_memory": student_driver.potential_memory,
+        "potential_kappa": student_driver.potential_kappa,
         "out": str(out_path),
     }
+    if weight_val != 1.0:
+        stats["transition_weight"] = weight_val
 
     stats_file = out_path.with_suffix("").with_suffix(".stats.json")
     stats_file.write_text(json.dumps(stats, indent=2) + "\n")
@@ -760,8 +944,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--max-turns", type=int, default=300)
     ap.add_argument("--maps", default=None,
                     help="棋盘 ID、文件路径或包含棋盘的目录；默认为发布包中的基础棋盘")
-    ap.add_argument("--teacher", choices=["default", "compound", "tactical"], default="default",
-                    help="标注教师策略类型：'default', 'compound' 或 'tactical'（默认 'default'）")
+    ap.add_argument("--teacher", choices=["default", "compound", "tactical", "role"], default="default",
+                    help="标注教师策略类型：'default', 'compound', 'tactical' 或 'role'（默认 'default'）")
     ap.add_argument("--hill-lead", type=int, default=6,
                     help="教师模型起步领先步数（默认 6）")
     ap.add_argument("--class", dest="cls", default="nano",
@@ -772,6 +956,12 @@ def main(argv: list[str] | None = None) -> None:
                     help="覆盖学生网络残差/空洞块数")
     ap.add_argument("--device", default=None,
                     help="推理设备（'cpu', 'cuda' 等）")
+    ap.add_argument("--potential-memory", choices=list(ALL_POTENTIAL_MODES), default="none",
+                    help="通道 8 连续测地势能模式：none, linear, log, inv（默认 none）")
+    ap.add_argument("--potential-kappa", type=float, default=DEFAULT_KAPPA,
+                    help="inv 势能衰减系数 kappa（默认 0.1）")
+    ap.add_argument("--transition-weight", type=float, default=1.0,
+                    help="攻丘过渡样本权重（默认 1.0 不写入额外列，设置为 3.0 启用因果攻丘加权）")
 
     argv = sys.argv[1:] if argv is None else argv
     a = ap.parse_args(argv)
@@ -806,6 +996,8 @@ def main(argv: list[str] | None = None) -> None:
             cls=a.cls,
             channels=a.channels,
             blocks=a.blocks,
+            potential_memory=a.potential_memory,
+            potential_kappa=a.potential_kappa,
         )
         print(f"Executing rollout iteration {k} with seed {iter_seed} -> {delta_path}...")
 
@@ -821,9 +1013,11 @@ def main(argv: list[str] | None = None) -> None:
             seed=iter_seed,
             maps=a.maps,
             teacher_type=a.teacher,
+            transition_weight=a.transition_weight,
         )
         print(f"Iteration {k} rollout complete: {rollout_stats['rows']} rows, "
               f"Disagreement: {rollout_stats['disagreement_rate'] * 100:.2f}%, "
+              f"Attack transition agreement: {rollout_stats['attack_transition_agreement'] * 100:.2f}%, "
               f"Novel state ratio: {rollout_stats['novel_state_ratio'] * 100:.2f}%")
 
         parts.append(delta_path)
@@ -836,9 +1030,14 @@ def main(argv: list[str] | None = None) -> None:
             iteration=k,
             stats_extra={
                 "disagreement_rate": rollout_stats["disagreement_rate"],
+                "overall_agreement": rollout_stats["overall_agreement"],
+                "attack_transition_agreement": rollout_stats["attack_transition_agreement"],
+                "onset_agreement": rollout_stats["onset_agreement"],
                 "novel_state_ratio": rollout_stats["novel_state_ratio"],
                 "ant_decisions": rollout_stats["ant_decisions"],
                 "disagreed_ants": rollout_stats["disagreed_ants"],
+                "transition_ant_decisions": rollout_stats["transition_ant_decisions"],
+                "transition_disagreed_ants": rollout_stats["transition_disagreed_ants"],
             },
         )
         print(f"Aggregated dataset: {agg_stats['rows']} total rows in {agg_stats['bytes']} bytes.")
