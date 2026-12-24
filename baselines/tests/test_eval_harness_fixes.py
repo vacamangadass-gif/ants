@@ -221,6 +221,123 @@ class TestExtractFramesMultiSeatAndMultiHill:
         assert r_fast["seats"][1]["points"] == 1.0 and r_fast["seats"][0]["points"] == 0.0
         assert r_fast["seats"][1]["hills_razed"] == 1 and r_fast["seats"][0]["hills_lost"] == 1
 
+    # 验证友好碰撞与敌对碰撞精确分离以及 seat_turns 透传
+    def test_friendly_vs_hostile_collision_separation_and_seat_turns(
+        self, real_multiseat_records: list[dict], tmp_path: Path
+    ) -> None:
+        for rec in real_multiseat_records:
+            for s in rec["seats"]:
+                assert s["friendly_collisions"] + s["hostile_collisions"] == s["collisions"]
+                assert 1 <= s["seat_turns"] <= rec["turns"]
+
+        # 构造 24x24 对称 2p-3h 真实 Wasm 棋盘回放，单回合同时触发 1 组友军碰撞和 1 组敌对碰撞
+        replay_file = tmp_path / "collision_split.json"
+        replay_payload = {
+            "match_id": "test-col-split",
+            "seed": 1,
+            "max_turns": 10,
+            "turns": 1,
+            "engine_ranks": [2, 1],
+            "scores": [0, 0],
+            "map": {
+                "id": "sym-col-test",
+                "players": 2,
+                "rows": 24,
+                "cols": 24,
+                "water": [0, 576],
+                "hills": [[2, 2], [14, 14], [2, 4], [14, 16], [13, 14], [1, 2]],
+                "food": [],
+                "food_target": 0,
+            },
+            "seats": [
+                {"seat": 0, "label": "s0", "seat_turns": 1, "infer_us_total": 1000, "infer_us_max": 1000, "strikes": 0, "forfeit": False},
+                {"seat": 1, "label": "s1", "seat_turns": 1, "infer_us_total": 500, "infer_us_max": 500, "strikes": 0, "forfeit": False},
+            ],
+            "deltas": [{"t": 0, "a": ["EWS", "---"]}],
+        }
+        replay_file.write_text(json.dumps(replay_payload), encoding="utf-8")
+
+        node_env = os.environ.copy()
+        node_env["ANTS_DIST_DIR"] = str(_resolve_dist_dir())
+        proc = subprocess.run(
+            ["node", str(EXTRACTOR.resolve()), str(replay_file)],
+            capture_output=True,
+            text=True,
+            env=node_env,
+        )
+        assert proc.returncode == 0, f"extract_frames.mjs 失败: {proc.stderr}"
+        parsed = json.loads(proc.stdout)
+        assert len(parsed) == 1
+        s0, s1 = parsed[0]["seats"]
+        assert s0["collisions"] == 3 and s0["friendly_collisions"] == 2 and s0["hostile_collisions"] == 1
+        assert s1["collisions"] == 1 and s1["friendly_collisions"] == 0 and s1["hostile_collisions"] == 1
+        assert s0["seat_turns"] == 1 and s1["seat_turns"] == 1
+
+    # 验证非连续席位安全索引以及按文件名 basename 过滤 _batch_ 临时文件
+    def test_non_contiguous_seats_and_basename_batch_filtering(self, tmp_path: Path) -> None:
+        batch_named_dir = tmp_path / "dir_with_batch_tag_inside"
+        batch_named_dir.mkdir(parents=True, exist_ok=True)
+        replay_file = batch_named_dir / "valid_sparse_seats.json"
+        skipped_file = batch_named_dir / "_batch_skip.json"
+        skipped_file.write_text("{}", encoding="utf-8")
+
+        replay_payload = {
+            "match_id": "sparse-seats",
+            "seed": 7,
+            "max_turns": 10,
+            "turns": 0,
+            "engine_ranks": [2, 3, 1],
+            "scores": [1, 0, 5],
+            "map": {
+                "id": "sym-3p",
+                "players": 3,
+                "rows": 24,
+                "cols": 24,
+                "water": [0, 576],
+                "hills": [[2, 2], [10, 10], [18, 18]],
+                "food": [],
+                "food_target": 0,
+            },
+            "seats": [
+                {"seat": 2, "label": "seat2", "seat_turns": 4, "infer_us_total": 400, "infer_us_max": 120, "strikes": 0, "forfeit": False},
+                {"seat": 0, "label": "seat0", "seat_turns": 7, "infer_us_total": 700, "infer_us_max": 150, "strikes": 0, "forfeit": False},
+            ],
+            "deltas": [],
+        }
+        replay_file.write_text(json.dumps(replay_payload), encoding="utf-8")
+
+        node_env = os.environ.copy()
+        node_env["ANTS_DIST_DIR"] = str(_resolve_dist_dir())
+
+        # 显式传入带 _batch_ 父目录的合法文件路径不应被误过滤
+        p_file = subprocess.run(
+            ["node", str(EXTRACTOR.resolve()), str(replay_file)],
+            capture_output=True,
+            text=True,
+            env=node_env,
+        )
+        assert p_file.returncode == 0, p_file.stderr
+        res_file = json.loads(p_file.stdout)
+        assert len(res_file) == 1
+
+        # 传入目录应跳过 _batch_skip.json 并正确按 seat_id 映射 ranks/scores/seat_turns
+        p_dir = subprocess.run(
+            ["node", str(EXTRACTOR.resolve()), str(batch_named_dir)],
+            capture_output=True,
+            text=True,
+            env=node_env,
+        )
+        assert p_dir.returncode == 0, p_dir.stderr
+        res_dir = json.loads(p_dir.stdout)
+        assert len(res_dir) == 1
+        rec = res_dir[0]
+        assert rec["players"] == 3
+        s0, s2 = rec["seats"]
+        assert s0["seat"] == 0 and s0["rank"] == 2 and s0["score"] == 1 and s0["seat_turns"] == 7
+        assert abs(s0["rank_pct"] - 0.5) < 1e-9
+        assert s2["seat"] == 2 and s2["rank"] == 1 and s2["score"] == 5 and s2["seat_turns"] == 4
+        assert abs(s2["rank_pct"] - 1.0) < 1e-9
+
 
 class TestRunMultiseatTournamentFixes:
     # 验证修复 s.get("orders") 键名缺陷后，真实阻塞率精确等于 blocked_orders / total_orders
@@ -446,6 +563,7 @@ class TestEvalLiveSuite:
                 "--trials-2p-per-opp", "1",
                 "--trials-multiseat", "1",
                 "--include-h2h",
+                "--check-memory-cap",
                 "--workers", "4",
                 "--registry", _resolve_registry(),
                 "--dist-dir", str(_resolve_dist_dir()),
@@ -459,11 +577,230 @@ class TestEvalLiveSuite:
             assert set(report["models"]["exp085"]["by_hills"].keys()) == {"1h", "2h"}
             assert report["models"]["exp085"]["overall"]["forfeits"] == 0
             assert report["models"]["exp085"]["overall"]["strikes"] == 0
+            assert "friendly_collision_rate" in report["models"]["exp085"]["overall"]
+            assert "hostile_collision_rate" in report["models"]["exp085"]["overall"]
+            assert "weighted_mean_delta_pp" in report["comparisons"]["exp085"]["paired_overall"]
             assert "exp085" in report["direct_h2h_2p"]
+            h2h = report["direct_h2h_2p"]["exp085"]
+            assert h2h["wins"] + h2h["draws"] + h2h["losses"] == h2h["n"]
+            assert "rank_pct_ci95" in h2h and "by_hills" in h2h
+            assert "memory_cap_checks" in report
+            assert report["memory_cap_checks"]["exp085"]["pass"] is True
             # 真实 exp085 在 4p-2h 上存在己方蚁穴驻留 HOLD 缺陷，应被门禁检出 FAIL
             acc = report["comparisons"]["exp085"]["acceptance"]
             assert acc["verdict"] == "FAIL"
             assert "own_hill_hold_healthy" in acc["failed_gates"]
+            assert acc["gates"]["memory_cap_within_budget"]["pass"] is True
         finally:
             if smoke_root.exists():
                 shutil.rmtree(smoke_root, ignore_errors=True)
+
+    # 验证分层比例抽样在 76 图分布下保留 1h/2h/3h 占比并覆盖 open 地形与大小尺寸棋盘
+    def test_stratified_smoke_sampling_proportions_terrains_and_sizes(self, tmp_path: Path) -> None:
+        maps_dir = tmp_path / "synthetic_live76"
+        maps_dir.mkdir(parents=True, exist_ok=True)
+        layout = [
+            # 2p: 23x1h, 5x2h, 2x3h (含 open, cave, maze, rooms 与 24x24..96x96)
+            *[(f"tiny-cave-{i}-2p-1h", 2, 1, 24, 24) for i in range(6)],
+            *[(f"tiny-maze-{i}-2p-1h", 2, 1, 24, 24) for i in range(4)],
+            *[(f"tinywide-maze-{i}-2p-1h", 2, 1, 24, 36) for i in range(6)],
+            ("tiny-open-2p-1h", 2, 1, 24, 24),
+            ("tinywide-open-2p-1h", 2, 1, 24, 36),
+            ("tiny-rooms-2p-1h", 2, 1, 24, 24),
+            *[(f"smallwide-cave-{i}-2p-1h", 2, 1, 36, 48) for i in range(3)],
+            ("mediumwide-cave-2p-1h", 2, 1, 48, 64),
+            ("smallwide-cave-2p-2h", 2, 2, 36, 48),
+            ("mediumwide-cave-2p-2h", 2, 2, 48, 64),
+            ("large-cave-2p-2h", 2, 2, 64, 64),
+            ("xlarge-maze-2p-2h", 2, 2, 96, 96),
+            ("xlarge-mazeb-2p-2h", 2, 2, 96, 96),
+            ("medium-maze-2p-3h", 2, 3, 48, 48),
+            ("xlarge-rooms-2p-3h", 2, 3, 96, 96),
+            # 4p: 12x1h, 17x2h, 5x3h
+            *[(f"small-maze-{i}-4p-1h", 4, 1, 36, 36) for i in range(5)],
+            *[(f"smallwide-rooms-{i}-4p-1h", 4, 1, 36, 48) for i in range(5)],
+            ("large-rooms-4p-1h", 4, 1, 64, 64),
+            ("largewide-cave-4p-1h", 4, 1, 64, 96),
+            *[(f"small-cave-{i}-4p-2h", 4, 2, 36, 36) for i in range(7)],
+            *[(f"smallwide-maze-{i}-4p-2h", 4, 2, 36, 48) for i in range(6)],
+            ("large-cave-4p-2h", 4, 2, 64, 64),
+            ("largewide-rooms-4p-2h", 4, 2, 64, 96),
+            ("xlarge-rooms-4p-2h", 4, 2, 96, 96),
+            ("xlarge-roomsb-4p-2h", 4, 2, 96, 96),
+            ("medium-maze-4p-3h", 4, 3, 48, 48),
+            ("medium-rooms-4p-3h", 4, 3, 48, 48),
+            ("mediumwide-cave-4p-3h", 4, 3, 48, 64),
+            ("mediumwide-rooms-4p-3h", 4, 3, 48, 64),
+            ("large-cave-4p-3h", 4, 3, 64, 64),
+            # 6p: 2x1h, 7x2h, 3x3h
+            ("largewide-rooms-6p-1h", 6, 1, 64, 96),
+            ("xlarge-maze-6p-1h", 6, 1, 96, 96),
+            *[(f"medium-cave-{i}-6p-2h", 6, 2, 48, 48) for i in range(4)],
+            ("largewide-maze-6p-2h", 6, 2, 64, 96),
+            ("xlarge-rooms-6p-2h", 6, 2, 96, 96),
+            ("xlarge-roomsb-6p-2h", 6, 2, 96, 96),
+            ("medium-rooms-6p-3h", 6, 3, 48, 48),
+            ("largewide-maze-6p-3h", 6, 3, 64, 96),
+            ("largewide-rooms-6p-3h", 6, 3, 64, 96),
+        ]
+        for mid, players, hps, r, c in layout:
+            hills = [[i % r, i % c] for i in range(players * hps)]
+            (maps_dir / f"{mid}.json").write_text(
+                json.dumps({"id": mid, "players": players, "rows": r, "cols": c, "hills": hills}),
+                encoding="utf-8",
+            )
+
+        dirs_to_check = [maps_dir]
+        real_live = Path("/home/host/project/ants/runs/eval_repro_audit/live_season_maps")
+        if real_live.is_dir():
+            dirs_to_check.append(real_live)
+
+        for target_dir in dirs_to_check:
+            picked = eval_live_suite.load_board_catalog(target_dir, cache_dir=tmp_path / "cache", max_maps_per_seat=6)
+            assert len(picked) == 18
+            by_sc_hills = {
+                sc: Counter(m.hills_per_seat for m in picked if m.players == sc)
+                for sc in (2, 4, 6)
+            }
+            assert by_sc_hills[2] == Counter({1: 4, 2: 1, 3: 1})
+            assert by_sc_hills[4] == Counter({1: 2, 2: 3, 3: 1})
+            assert by_sc_hills[6] == Counter({1: 1, 2: 4, 3: 1})
+            terrains = {m.terrain for m in picked}
+            assert {"open", "cave", "maze", "rooms"}.issubset(terrains)
+            sizes = {m.size_label for m in picked}
+            assert "24x24" in sizes and "96x96" in sizes
+            assert {"square", "rect"} == {m.shape for m in picked}
+
+    # 验证席位加权配对比较（LIVE_SEAT_WEIGHTS）及碰撞率聚合指标
+    def test_seat_weighted_paired_comparison_and_collision_rates(self, real_multiseat_records: list[dict]) -> None:
+        cand_trials: dict[str, dict] = {}
+        base_trials: dict[str, dict] = {}
+        for i in range(6):
+            cand_trials[f"2p:m{i}:opp:r0"] = {"rank_pct": 0.60}
+            base_trials[f"2p:m{i}:opp:r0"] = {"rank_pct": 0.50}
+        for i in range(2):
+            cand_trials[f"4p:m{i}:t0"] = {"rank_pct": 0.30}
+            base_trials[f"4p:m{i}:t0"] = {"rank_pct": 0.50}
+            cand_trials[f"6p:m{i}:t0"] = {"rank_pct": 0.50}
+            base_trials[f"6p:m{i}:t0"] = {"rank_pct": 0.50}
+
+        res = eval_live_suite.compute_paired_comparison(cand_trials, base_trials)
+        assert res["paired_trials"] == 10
+        assert res["mean_delta_pp"] == 2.0
+        expected_w = round(0.522 * 10.0 + 0.370 * (-20.0) + 0.108 * 0.0, 2)
+        assert res["weighted_mean_delta_pp"] == expected_w
+        assert res["seat_weights"] == {"2p": 0.522, "4p": 0.37, "6p": 0.108}
+        assert res["by_seat"]["2p"]["mean_delta_pp"] == 10.0
+        assert res["by_seat"]["4p"]["mean_delta_pp"] == -20.0
+
+        seats_all = [s for rec in real_multiseat_records for s in rec["seats"]]
+        agg = eval_live_suite.aggregate_seat_metrics(seats_all)
+        total_orders_denom = sum(int(s["all_orders"]) for s in seats_all)
+        exp_f_rate = round(sum(int(s["friendly_collisions"]) for s in seats_all) / total_orders_denom, 6)
+        exp_h_rate = round(sum(int(s["hostile_collisions"]) for s in seats_all) / total_orders_denom, 6)
+        assert agg["friendly_collision_rate"] == exp_f_rate
+        assert agg["hostile_collision_rate"] == exp_h_rate
+        assert agg["mean_turn_infer_ms"] > 0.0
+
+    # 验证大轮次与多对手场景下配对对局随机种子严格不重叠
+    def test_seed_schedule_non_overlapping_for_large_trials(self) -> None:
+        models_root = _resolve_models_root()
+        base = eval_live_suite.load_model_spec(models_root / "exp033")
+        cand = eval_live_suite.load_model_spec(models_root / "exp085")
+        opps = eval_live_suite.resolve_opponents(
+            opponent_names=["exp011", "exp021", "exp083"],
+            models_root=models_root,
+            starter_root=None,
+            exclude_names={base.name, cand.name},
+        )
+        boards = eval_live_suite.load_board_catalog(REPO_ROOT / "maps", cache_dir=REPO_ROOT / "runs" / "_unused")
+        boards_246 = [b for b in boards if b.players in (2, 4, 6)]
+        rows, trial_meta, h2h_meta = eval_live_suite.build_paired_live_schedule(
+            boards=boards_246,
+            evaluated_models=[base, cand],
+            opponents=opps,
+            seed=2026,
+            trials_2p_per_opp=15,
+            trials_multiseat=120,
+            include_h2h=True,
+            baseline_name=base.name,
+        )
+        rows_by_id = {r["id"]: r for r in rows}
+        seeds_paired = {mt["trial_key"]: rows_by_id[mt["match_id"]]["seed"] for mt in trial_meta}
+        seeds_h2h = {
+            (hm["map_id"], hm["candidate_seat"]): rows_by_id[hm["match_id"]]["seed"]
+            for hm in h2h_meta
+        }
+        assert len(set(seeds_paired.values())) == len(seeds_paired)
+        assert len(set(seeds_h2h.values())) == len(seeds_h2h)
+        assert set(seeds_paired.values()).isdisjoint(set(seeds_h2h.values()))
+
+    # 验证重复候选名称与缺少 --include-h2h 的 --require-h2h-win 立即快速失败
+    def test_duplicate_candidate_and_h2h_flag_fast_fail(self, tmp_path: Path) -> None:
+        models_root = _resolve_models_root()
+        with pytest.raises(ValueError, match="重复的模型名称"):
+            eval_live_suite.main([
+                "--candidates", str(models_root / "exp085"), str(models_root / "exp085"),
+                "--baseline", str(models_root / "exp033"),
+                "--maps", str(REPO_ROOT / "maps"),
+                "--models-root", str(models_root),
+                "--out", str(tmp_path / "dup.json"),
+            ])
+
+        with pytest.raises(ValueError, match="直接|include-h2h"):
+            eval_live_suite.main([
+                "--candidates", str(models_root / "exp085"),
+                "--baseline", str(models_root / "exp033"),
+                "--maps", str(REPO_ROOT / "maps"),
+                "--models-root", str(models_root),
+                "--require-h2h-win",
+                "--out", str(tmp_path / "noh2h.json"),
+            ])
+
+    # 验证 1h 门禁、direct_h2h_2p 胜负门禁及 --check-memory-cap 真实准入检查
+    def test_1h_gate_direct_h2h_win_and_memory_cap_check(self) -> None:
+        base_rep = {
+            "weighted_live_rank_pct": 80.0,
+            "overall": {"forfeits": 0, "strikes": 0, "max_infer_ms": 180.0, "on_own_hill_hold_rate": 0.01, "hold_rate": 0.03},
+            "by_seat": {"2p": {"rank_pct": 82.0}, "4p": {"rank_pct": 79.0}, "6p": {"rank_pct": 74.0}},
+            "by_hills": {"1h": {"rank_pct": 80.0}, "2h": {"rank_pct": 82.0}, "3h": {"rank_pct": 75.0}},
+        }
+        drop_1h_cand = {
+            "weighted_live_rank_pct": 85.0,
+            "overall": {"forfeits": 0, "strikes": 0, "max_infer_ms": 200.0, "on_own_hill_hold_rate": 0.01, "hold_rate": 0.03},
+            "by_seat": {"2p": {"rank_pct": 86.0}, "4p": {"rank_pct": 85.0}, "6p": {"rank_pct": 80.0}},
+            "by_hills": {"1h": {"rank_pct": 79.5}, "2h": {"rank_pct": 86.0}, "3h": {"rank_pct": 82.0}},
+        }
+        res_1h = eval_live_suite.evaluate_acceptance_gates(
+            drop_1h_cand, base_rep, eval_live_suite.GateConfig(turn_ms=500.0)
+        )
+        assert res_1h["verdict"] == "FAIL"
+        assert res_1h["failed_gates"] == ["multi_hill_no_collapse"]
+        assert res_1h["gates"]["multi_hill_no_collapse"]["slices"]["1h"]["pass"] is False
+
+        cfg_h2h = eval_live_suite.GateConfig(turn_ms=500.0, require_h2h_win=True)
+        strong_cand = {
+            "weighted_live_rank_pct": 86.0,
+            "overall": {"forfeits": 0, "strikes": 0, "max_infer_ms": 200.0, "on_own_hill_hold_rate": 0.01, "hold_rate": 0.03},
+            "by_seat": {"2p": {"rank_pct": 86.0}, "4p": {"rank_pct": 85.0}, "6p": {"rank_pct": 80.0}},
+            "by_hills": {"1h": {"rank_pct": 85.0}, "2h": {"rank_pct": 86.0}, "3h": {"rank_pct": 82.0}},
+        }
+        win_h2h = {"n": 12, "wins": 8, "draws": 1, "losses": 3, "rank_pct": 70.83, "score_rate": 0.708333, "rank_pct_ci95": [45.0, 96.6]}
+        lose_h2h = {"n": 12, "wins": 4, "draws": 2, "losses": 6, "rank_pct": 41.67, "score_rate": 0.416667, "rank_pct_ci95": [15.0, 68.3]}
+        assert eval_live_suite.evaluate_acceptance_gates(strong_cand, base_rep, cfg_h2h, cand_h2h=win_h2h)["verdict"] == "PASS"
+        fail_h2h = eval_live_suite.evaluate_acceptance_gates(strong_cand, base_rep, cfg_h2h, cand_h2h=lose_h2h)
+        assert fail_h2h["verdict"] == "FAIL"
+        assert fail_h2h["failed_gates"] == ["direct_h2h_beats_baseline"]
+
+        models_root = _resolve_models_root()
+        spec_fix = eval_live_suite.load_model_spec(models_root / "exp085_fix")
+        mem_ok = eval_live_suite.check_model_memory_cap(spec_fix, registry=_resolve_registry())
+        assert mem_ok["pass"] is True
+        assert mem_ok["bytes_at_max"] == 29760
+        assert mem_ok["round_trip"]["failed"] == 0
+        assert eval_live_suite.evaluate_acceptance_gates(strong_cand, base_rep, eval_live_suite.GateConfig(), memory_cap_check=mem_ok)["verdict"] == "PASS"
+
+        mem_bad = {"pass": False, "verdict": "MEMORY_TOO_LARGE", "reason": "exceeds cap", "bytes_at_max": 133920, "cell_bytes": 9, "round_trip": {"checked": 202, "failed": 0}}
+        fail_mem = eval_live_suite.evaluate_acceptance_gates(strong_cand, base_rep, eval_live_suite.GateConfig(), memory_cap_check=mem_bad)
+        assert fail_mem["verdict"] == "FAIL"
+        assert fail_mem["failed_gates"] == ["memory_cap_within_budget"]

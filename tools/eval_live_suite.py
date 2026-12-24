@@ -8,7 +8,7 @@ import random
 import shutil
 import subprocess
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +62,7 @@ class GateConfig:
     max_slice_drop_pp: float = 0.0
     max_own_hill_hold: float = 0.05
     max_hold: float = 0.08
+    require_h2h_win: bool = False
 
 
 def infer_terrain_family(map_id: str, explicit_terrain: str | None = None) -> str:
@@ -103,6 +104,8 @@ def resolve_opponents(
                 spec = load_model_spec(Path(raw_path), name=alias.strip())
             else:
                 spec = load_model_spec(Path(item))
+            if spec.name in resolved:
+                raise ValueError(f"检测到重复的对手模型名称 '{spec.name}': {spec.weights}")
             if spec.name not in excluded:
                 resolved[spec.name] = spec
         return resolved
@@ -126,6 +129,90 @@ def resolve_opponents(
             )
         resolved[name] = load_model_spec(found, name=name)
     return resolved
+
+
+def _allocate_proportional_quotas(counts_by_key: dict[int, int], target: int) -> dict[int, int]:
+    """按完整棋盘目录中的桶占比分配整型配额，尽量保留每个非空蚁穴配置。"""
+    keys = sorted(counts_by_key.keys())
+    total = sum(counts_by_key.values())
+    if not keys or target <= 0 or total <= 0:
+        return {k: 0 for k in keys}
+    if target >= total:
+        return {k: counts_by_key[k] for k in keys}
+
+    ideal = {k: target * counts_by_key[k] / total for k in keys}
+    if target >= len(keys):
+        quotas = {k: 1 for k in keys}
+        rem = target - len(keys)
+    else:
+        quotas = {k: 0 for k in keys}
+        rem = target
+
+    while rem > 0:
+        eligible = [k for k in keys if quotas[k] < counts_by_key[k]]
+        if not eligible:
+            break
+        best_k = max(eligible, key=lambda k: (ideal[k] - quotas[k], counts_by_key[k], -k))
+        quotas[best_k] += 1
+        rem -= 1
+    return quotas
+
+
+def _sample_seat_boards(
+    group: list[BoardMeta],
+    target: int,
+    global_terrains: Counter[str],
+    global_sizes: Counter[str],
+) -> list[BoardMeta]:
+    """在单席位分桶内按比例配额、面积分位数与地形/长宽多样性抽取代表性棋盘。"""
+    if target >= len(group):
+        return list(group)
+
+    by_hills: dict[int, list[BoardMeta]] = defaultdict(list)
+    for m in group:
+        by_hills[m.hills_per_seat].append(m)
+    quotas = _allocate_proportional_quotas({h: len(v) for h, v in by_hills.items()}, target)
+
+    seat_terrains: Counter[str] = Counter()
+    seat_shapes: Counter[str] = Counter()
+    seat_sizes: Counter[str] = Counter()
+    selected: list[BoardMeta] = []
+
+    for h in sorted(by_hills.keys(), key=lambda key: (-quotas[key], key)):
+        q = quotas[h]
+        if q <= 0:
+            continue
+        bucket = sorted(by_hills[h], key=lambda m: (m.rows * m.cols, m.terrain, m.map_id))
+        length = len(bucket)
+        used: set[int] = set()
+        for i in range(q):
+            lo = (i * length) // q
+            hi = ((i + 1) * length) // q
+            target_idx = (length // 2) if q == 1 else round(i * (length - 1) / (q - 1))
+            cands = [j for j in range(lo, hi) if j not in used]
+            if not cands:
+                cands = [j for j in range(length) if j not in used]
+            best_j = max(
+                cands,
+                key=lambda j: (
+                    1 if seat_terrains[bucket[j].terrain] == 0 else 0,
+                    1 if global_terrains[bucket[j].terrain] == 0 else 0,
+                    1 if seat_shapes[bucket[j].shape] == 0 else 0,
+                    1 if seat_sizes[bucket[j].size_label] == 0 else 0,
+                    1 if global_sizes[bucket[j].size_label] == 0 else 0,
+                    -abs(j - target_idx),
+                ),
+            )
+            used.add(best_j)
+            chosen = bucket[best_j]
+            selected.append(chosen)
+            seat_terrains[chosen.terrain] += 1
+            global_terrains[chosen.terrain] += 1
+            seat_shapes[chosen.shape] += 1
+            seat_sizes[chosen.size_label] += 1
+            global_sizes[chosen.size_label] += 1
+
+    return selected
 
 
 def load_board_catalog(
@@ -188,32 +275,18 @@ def load_board_catalog(
     metas.sort(key=lambda m: (m.players, m.hills_per_seat, m.rows * m.cols, m.map_id))
 
     if max_maps_per_seat is not None and max_maps_per_seat > 0:
-        # 按席位分桶均匀抽样，尽量同时保留不同蚁穴数 (1h/2h/3h) 以保证冒烟验证覆盖度
+        # 按席位比例配额与面积分位数抽样，还原 1h/2h/3h 占比并覆盖大小图与全部地形族
         by_sc: dict[int, list[BoardMeta]] = defaultdict(list)
         for m in metas:
             by_sc[m.players].append(m)
+        global_terrains: Counter[str] = Counter()
+        global_sizes: Counter[str] = Counter()
         picked: list[BoardMeta] = []
         for sc in sorted(by_sc.keys()):
-            group = by_sc[sc]
-            by_hills: dict[int, list[BoardMeta]] = defaultdict(list)
-            for m in group:
-                by_hills[m.hills_per_seat].append(m)
-            selected: list[BoardMeta] = []
-            hill_keys = sorted(by_hills.keys())
-            if hill_keys:
-                offset = sc % len(hill_keys)
-                hill_keys = hill_keys[offset:] + hill_keys[:offset]
-            cursor = {h: 0 for h in hill_keys}
-            while len(selected) < min(max_maps_per_seat, len(group)):
-                progressed = False
-                for h in hill_keys:
-                    if cursor[h] < len(by_hills[h]) and len(selected) < max_maps_per_seat:
-                        selected.append(by_hills[h][cursor[h]])
-                        cursor[h] += 1
-                        progressed = True
-                if not progressed:
-                    break
-            picked.extend(selected)
+            picked.extend(
+                _sample_seat_boards(by_sc[sc], max_maps_per_seat, global_terrains, global_sizes)
+            )
+        picked.sort(key=lambda m: (m.players, m.hills_per_seat, m.rows * m.cols, m.map_id))
         metas = picked
 
     return metas
@@ -242,12 +315,21 @@ def build_paired_live_schedule(
     boards_2p = [b for b in boards if b.players == 2]
     boards_ms = [b for b in boards if b.players > 2]
 
+    # 动态不重叠种子步长：在常规规模下保持历史基准种子不变，并在大试验规模下保证零碰撞
+    stride_2p_opp = max(10, trials_2p_per_opp)
+    stride_2p_map = max(100, len(opp_names) * stride_2p_opp)
+    base_2p_paired = seed + 10_000
+    base_2p_h2h = base_2p_paired + max(40_000, len(boards_2p) * stride_2p_map)
+    stride_ms_t = max(100, trials_multiseat)
+    stride_ms_sc = max(10_000, len(boards_ms) * stride_ms_t)
+    base_ms = max(seed + 100_000, base_2p_h2h + max(50_000, len(boards_2p) * 10))
+
     for idx_m, b in enumerate(boards_2p):
         for idx_o, opp_name in enumerate(opp_names):
             opp_spec = opponents[opp_name]
             for r in range(trials_2p_per_opp):
                 flip = (idx_m + idx_o + r) % 2
-                match_seed = seed + 10000 + idx_m * 100 + idx_o * 10 + r
+                match_seed = base_2p_paired + idx_m * stride_2p_map + idx_o * stride_2p_opp + r
                 trial_key = f"2p:{b.map_id}:{opp_name}:r{r}"
                 for model in evaluated_models:
                     mid = f"live-2p-{b.map_id}-{opp_name}-r{r}-{model.name}"
@@ -279,7 +361,7 @@ def build_paired_live_schedule(
                     mid = f"h2h-2p-{b.map_id}-{cand_spec.name}-vs-{baseline_name}-f{flip}"
                     rows.append({
                         "id": mid,
-                        "seed": seed + 50000 + idx_m * 10 + flip,
+                        "seed": base_2p_h2h + idx_m * 10 + flip,
                         "map": str(b.path),
                         "seat_count": 2,
                         "seats": [first.seat(0), second.seat(1)],
@@ -295,7 +377,7 @@ def build_paired_live_schedule(
     for idx_m, b in enumerate(boards_ms):
         sc = b.players
         for t in range(trials_multiseat):
-            match_seed = seed + 100000 + sc * 10000 + idx_m * 100 + t
+            match_seed = base_ms + sc * stride_ms_sc + idx_m * stride_ms_t + t
             focal_seat = (idx_m + t) % sc
             bg_names = [rng.choice(opp_names) for _ in range(sc - 1)]
             trial_key = f"{sc}p:{b.map_id}:t{t}"
@@ -412,7 +494,12 @@ def aggregate_seat_metrics(items: list[dict[str, Any]], turn_ms: float = 500.0) 
     osc2_elig = sum(int(x.get("osc2_eligible", 0)) for x in items)
     combat_deaths = sum(int(x.get("combat_deaths", 0)) for x in items)
     combat_kills = sum(float(x.get("combat_kills", 0.0)) for x in items)
+    friendly_collisions = sum(int(x.get("friendly_collisions", 0)) for x in items)
+    hostile_collisions = sum(int(x.get("hostile_collisions", 0)) for x in items)
+    collision_denom = max(all_orders, total_orders, 1)
     infer_max_ms_list = [float(x.get("infer_us_max", 0)) / 1000.0 for x in items]
+    infer_us_total = sum(float(x.get("infer_us_total", 0)) for x in items)
+    seat_turns_total = sum(int(x.get("seat_turns", 0)) for x in items)
 
     ants_curve: dict[str, float | None] = {}
     for cp in ANT_CHECKPOINTS:
@@ -423,7 +510,7 @@ def aggregate_seat_metrics(items: list[dict[str, Any]], turn_ms: float = 500.0) 
         ]
         ants_curve[str(cp)] = round(sum(vals) / len(vals), 2) if vals else None
 
-    return {
+    out = {
         "n": n,
         "rank_pct": round(100.0 * sum(float(x["rank_pct"]) for x in items) / n, 2),
         "mean_rank": round(sum(float(x["rank"]) for x in items) / n, 3),
@@ -440,6 +527,10 @@ def aggregate_seat_metrics(items: list[dict[str, Any]], turn_ms: float = 500.0) 
         "combat_kills_mean": round(combat_kills / n, 1),
         "kd_ratio": round(combat_kills / max(combat_deaths, 1), 3),
         "collisions_mean": round(sum(float(x.get("collisions", 0)) for x in items) / n, 1),
+        "friendly_collisions_mean": round(friendly_collisions / n, 2),
+        "hostile_collisions_mean": round(hostile_collisions / n, 2),
+        "friendly_collision_rate": round(friendly_collisions / collision_denom, 6),
+        "hostile_collision_rate": round(hostile_collisions / collision_denom, 6),
         "blocked_rate": round(blocked_orders / max(total_orders, 1), 6),
         "hold_rate": round(hold_orders / max(all_orders, 1), 4),
         "on_own_hill_hold_rate": round(own_hill_holds / max(own_hill_steps, 1), 4) if own_hill_steps > 0 else 0.0,
@@ -452,49 +543,104 @@ def aggregate_seat_metrics(items: list[dict[str, Any]], turn_ms: float = 500.0) 
         "strikes": sum(int(x.get("strikes", 0)) for x in items),
         "forfeits": sum(1 for x in items if x.get("forfeit")),
     }
+    if seat_turns_total > 0:
+        out["mean_turn_infer_ms"] = round(infer_us_total / (1000.0 * seat_turns_total), 2)
+    return out
+
+
+def _wilson_ci(successes: int, total: int, z: float = 1.959963984540054) -> list[float]:
+    if total <= 0:
+        return [0.0, 0.0]
+    p = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    var_term = p * (1.0 - p) / total + z2 / (4.0 * total * total)
+    spread = (z * math.sqrt(max(0.0, var_term))) / denom
+    return [round(max(0.0, center - spread), 6), round(min(1.0, center + spread), 6)]
+
+
+def _sem_ci(values: list[float], z: float = 1.959963984540054) -> list[float]:
+    n = len(values)
+    if n <= 0:
+        return [0.0, 0.0]
+    if n == 1:
+        val = float(values[0])
+        return [round(val, 6), round(val, 6)]
+    mean_v = sum(values) / n
+    var = sum((x - mean_v) ** 2 for x in values) / (n - 1)
+    sem = math.sqrt(var / n)
+    return [round(max(0.0, mean_v - z * sem), 6), round(min(1.0, mean_v + z * sem), 6)]
+
+
+def _normalize_seat_weights(
+    present_seats: list[int],
+    seat_weights: dict[int, float] | None = None,
+) -> dict[int, float]:
+    weights_src = seat_weights or LIVE_SEAT_WEIGHTS
+    active = {sc: weights_src[sc] for sc in present_seats if sc in weights_src}
+    if not active:
+        if not present_seats:
+            return {}
+        eq = 1.0 / len(present_seats)
+        return {sc: eq for sc in sorted(present_seats)}
+    w_sum = sum(active.values())
+    return {sc: w / w_sum for sc, w in sorted(active.items())}
 
 
 def compute_weighted_live_rank_pct(
     by_seat_metrics: dict[str, dict[str, Any]],
     seat_weights: dict[int, float] | None = None,
 ) -> tuple[float, dict[str, float]]:
-    weights_src = seat_weights or LIVE_SEAT_WEIGHTS
-    active: dict[int, float] = {}
-    for sc_key, stats in by_seat_metrics.items():
-        sc = int(sc_key.rstrip("p"))
-        if stats and sc in weights_src:
-            active[sc] = weights_src[sc]
-    if not active:
-        # 若测试集仅包含非标准席位（如 3p/8p），回退为等权均值并显式记录权重
-        present = [int(k.rstrip("p")) for k, v in by_seat_metrics.items() if v]
-        if not present:
-            return 0.0, {}
-        eq = 1.0 / len(present)
-        norm_weights = {f"{sc}p": round(eq, 4) for sc in sorted(present)}
-        val = sum(by_seat_metrics[f"{sc}p"]["rank_pct"] * eq for sc in present)
-        return round(val, 2), norm_weights
-
-    w_sum = sum(active.values())
-    norm = {sc: w / w_sum for sc, w in active.items()}
+    present = [int(k.rstrip("p")) for k, v in by_seat_metrics.items() if v]
+    if not present:
+        return 0.0, {}
+    norm = _normalize_seat_weights(present, seat_weights=seat_weights)
     weighted = sum(by_seat_metrics[f"{sc}p"]["rank_pct"] * w for sc, w in norm.items())
     return round(weighted, 2), {f"{sc}p": round(w, 4) for sc, w in sorted(norm.items())}
+
+
+def _infer_trial_seat(trial_key: str, trial_seats: dict[str, int] | None) -> int | None:
+    if trial_seats is not None and trial_key in trial_seats:
+        return int(trial_seats[trial_key])
+    prefix, sep, _ = trial_key.partition("p:")
+    if sep and prefix.isdigit():
+        return int(prefix)
+    return None
 
 
 def compute_paired_comparison(
     cand_by_trial: dict[str, dict[str, Any]],
     base_by_trial: dict[str, dict[str, Any]],
+    seat_weights: dict[int, float] | None = None,
+    trial_seats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     shared = sorted(set(cand_by_trial.keys()) & set(base_by_trial.keys()))
     if not shared:
-        return {"paired_trials": 0, "candidate_better": 0, "tie": 0, "baseline_better": 0, "mean_delta_pp": 0.0, "ci95_pp": [0.0, 0.0]}
+        return {
+            "paired_trials": 0,
+            "candidate_better": 0,
+            "tie": 0,
+            "baseline_better": 0,
+            "mean_delta_pp": 0.0,
+            "ci95_pp": [0.0, 0.0],
+            "weighted_mean_delta_pp": 0.0,
+            "weighted_ci95_pp": [0.0, 0.0],
+            "seat_weights": {},
+            "by_seat": {},
+        }
 
     deltas: list[float] = []
+    by_seat_deltas: dict[int, list[float]] = defaultdict(list)
     better = tie = worse = 0
     for tk in shared:
         c_rp = float(cand_by_trial[tk]["rank_pct"]) * 100.0
         b_rp = float(base_by_trial[tk]["rank_pct"]) * 100.0
         diff = c_rp - b_rp
         deltas.append(diff)
+        sc = _infer_trial_seat(tk, trial_seats)
+        if sc is not None:
+            by_seat_deltas[sc].append(diff)
         if diff > 1e-9:
             better += 1
         elif diff < -1e-9:
@@ -508,6 +654,44 @@ def compute_paired_comparison(
         se = math.sqrt(var / len(deltas))
     else:
         se = 0.0
+
+    # 分席位加权配对均值与分层置信区间，与 LIVE_SEAT_WEIGHTS 口径保持一致
+    by_seat_summary: dict[str, dict[str, Any]] = {}
+    if by_seat_deltas and len(sum(by_seat_deltas.values(), [])) == len(shared):
+        norm = _normalize_seat_weights(sorted(by_seat_deltas.keys()), seat_weights=seat_weights)
+        weighted_mean_d = 0.0
+        weighted_var = 0.0
+        for sc in sorted(by_seat_deltas.keys()):
+            d_sc = by_seat_deltas[sc]
+            n_sc = len(d_sc)
+            m_sc = sum(d_sc) / n_sc
+            if n_sc >= 2:
+                v_sc = sum((x - m_sc) ** 2 for x in d_sc) / (n_sc - 1)
+                se_sc = math.sqrt(v_sc / n_sc)
+            else:
+                v_sc = 0.0
+                se_sc = 0.0
+            by_seat_summary[f"{sc}p"] = {
+                "paired_trials": n_sc,
+                "mean_delta_pp": round(m_sc, 2),
+                "ci95_pp": [round(m_sc - 1.96 * se_sc, 2), round(m_sc + 1.96 * se_sc, 2)],
+            }
+            if sc in norm:
+                w_sc = norm[sc]
+                weighted_mean_d += w_sc * m_sc
+                if n_sc >= 2:
+                    weighted_var += (w_sc ** 2) * (v_sc / n_sc)
+        weighted_se = math.sqrt(weighted_var)
+        weighted_ci = [
+            round(weighted_mean_d - 1.96 * weighted_se, 2),
+            round(weighted_mean_d + 1.96 * weighted_se, 2),
+        ]
+        norm_out = {f"{sc}p": round(w, 4) for sc, w in sorted(norm.items())}
+    else:
+        weighted_mean_d = mean_d
+        weighted_ci = [round(mean_d - 1.96 * se, 2), round(mean_d + 1.96 * se, 2)]
+        norm_out = {}
+
     return {
         "paired_trials": len(shared),
         "candidate_better": better,
@@ -515,6 +699,60 @@ def compute_paired_comparison(
         "baseline_better": worse,
         "mean_delta_pp": round(mean_d, 2),
         "ci95_pp": [round(mean_d - 1.96 * se, 2), round(mean_d + 1.96 * se, 2)],
+        "weighted_mean_delta_pp": round(weighted_mean_d, 2),
+        "weighted_ci95_pp": weighted_ci,
+        "seat_weights": norm_out,
+        "by_seat": by_seat_summary,
+    }
+
+
+def check_model_memory_cap(
+    spec: ModelSpec,
+    registry: str,
+    flat_bytes: int = 102400,
+    cell_bytes: int = 1,
+) -> dict[str, Any]:
+    """调用官方 tinybrains check --json 核验单个候选模型的平台内存预算与往返一致性。"""
+    env = os.environ.copy()
+    env["TINYBRAINS_REGISTRY"] = registry
+    res = subprocess.run(
+        [
+            CLI,
+            "check",
+            str(spec.weights),
+            str(spec.manifest),
+            "--memory-flat-bytes",
+            str(flat_bytes),
+            "--memory-cell-bytes",
+            str(cell_bytes),
+            "--json",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if not res.stdout.strip():
+        raise RuntimeError(f"tinybrains check 无输出 ({spec.name}):\n{res.stderr}")
+    said = json.loads(res.stdout)
+    mem = said.get("memory") or {}
+    rt = mem.get("round_trip") or {}
+    rt_failed = int(rt.get("failed", 0)) if rt else 0
+    passed = bool(said.get("ok")) and (mem.get("verdict") is None) and rt_failed == 0
+    return {
+        "model": spec.name,
+        "pass": passed,
+        "ok": bool(said.get("ok")),
+        "verdict": mem.get("verdict"),
+        "reason": mem.get("reason") or said.get("reason"),
+        "cell_bytes": mem.get("cell_bytes"),
+        "bytes_at_max": mem.get("bytes_at_max"),
+        "bytes_at_min": mem.get("bytes_at_min"),
+        "memory_flat_bytes": int(flat_bytes),
+        "memory_cell_bytes": int(cell_bytes),
+        "round_trip": rt,
+        "size_metric_bytes": said.get("size_metric_bytes"),
+        "probe_median_ms": (said.get("probe") or {}).get("median_ms"),
     }
 
 
@@ -522,6 +760,8 @@ def evaluate_acceptance_gates(
     cand_report: dict[str, Any],
     base_report: dict[str, Any],
     gate_cfg: GateConfig,
+    cand_h2h: dict[str, Any] | None = None,
+    memory_cap_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     c_all = cand_report["overall"]
     c_weighted = float(cand_report["weighted_live_rank_pct"])
@@ -542,7 +782,7 @@ def evaluate_acceptance_gates(
 
     hill_checks: dict[str, dict[str, Any]] = {}
     multi_hill_ok = True
-    for h_key in ("2h", "3h"):
+    for h_key in ("1h", "2h", "3h"):
         if h_key not in base_report["by_hills"] or h_key not in cand_report["by_hills"]:
             continue
         c_rp = float(cand_report["by_hills"][h_key]["rank_pct"])
@@ -553,7 +793,7 @@ def evaluate_acceptance_gates(
         if not passed:
             multi_hill_ok = False
 
-    gates = {
+    gates: dict[str, dict[str, Any]] = {
         "zero_forfeits_and_strikes": {
             "pass": (c_all["forfeits"] == 0 and c_all["strikes"] == 0),
             "actual": {"forfeits": c_all["forfeits"], "strikes": c_all["strikes"]},
@@ -592,12 +832,84 @@ def evaluate_acceptance_gates(
         },
     }
 
+    if gate_cfg.require_h2h_win:
+        if cand_h2h is None or int(cand_h2h.get("n", 0)) == 0:
+            raise ValueError("启用 require_h2h_win 时必须提供非空的 direct_h2h_2p 结果")
+        h2h_rp = float(cand_h2h["rank_pct"])
+        gates["direct_h2h_beats_baseline"] = {
+            "pass": h2h_rp > 50.0,
+            "rank_pct": h2h_rp,
+            "score_rate": float(cand_h2h.get("score_rate", round(h2h_rp / 100.0, 6))),
+            "wins": int(cand_h2h.get("wins", 0)),
+            "draws": int(cand_h2h.get("draws", 0)),
+            "losses": int(cand_h2h.get("losses", 0)),
+            "ci95_pp": cand_h2h.get("rank_pct_ci95"),
+            "threshold_rank_pct": 50.0,
+        }
+
+    if memory_cap_check is not None:
+        gates["memory_cap_within_budget"] = {
+            "pass": bool(memory_cap_check["pass"]),
+            "verdict": memory_cap_check.get("verdict"),
+            "reason": memory_cap_check.get("reason"),
+            "bytes_at_max": memory_cap_check.get("bytes_at_max"),
+            "cell_bytes": memory_cap_check.get("cell_bytes"),
+            "round_trip_failed": (memory_cap_check.get("round_trip") or {}).get("failed"),
+        }
+
     failed = [name for name, g in gates.items() if not g["pass"]]
     return {
         "verdict": "PASS" if not failed else "FAIL",
         "failed_gates": failed,
         "gates": gates,
     }
+
+
+def _aggregate_h2h_entries(
+    entries: list[tuple[dict[str, Any], dict[str, Any]]],
+    board_by_id: dict[str, BoardMeta],
+    turn_ms: float,
+) -> dict[str, Any]:
+    items = [c_seat for _, c_seat in entries]
+    summary = aggregate_seat_metrics(items, turn_ms=turn_ms)
+    pts_list = [float(x["rank_pct"]) for x in items]
+    wins = sum(1 for p in pts_list if p > 0.5 + 1e-9)
+    draws = sum(1 for p in pts_list if abs(p - 0.5) <= 1e-9)
+    losses = sum(1 for p in pts_list if p < 0.5 - 1e-9)
+    n = len(items)
+    score_rate = sum(pts_list) / n if n > 0 else 0.0
+    if draws == 0:
+        ci95 = _wilson_ci(wins, n)
+        ci_method = "Wilson CI (95%)"
+    else:
+        ci95 = _sem_ci(pts_list)
+        ci_method = "95% SEM CI"
+
+    by_hills_items: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for hm, c_seat in entries:
+        bm = board_by_id.get(hm["map_id"])
+        if bm is not None:
+            by_hills_items[f"{bm.hills_per_seat}h"].append(c_seat)
+
+    by_hills: dict[str, Any] = {}
+    for h_key, h_items in sorted(by_hills_items.items()):
+        h_agg = aggregate_seat_metrics(h_items, turn_ms=turn_ms)
+        h_pts = [float(x["rank_pct"]) for x in h_items]
+        h_agg["wins"] = sum(1 for p in h_pts if p > 0.5 + 1e-9)
+        h_agg["draws"] = sum(1 for p in h_pts if abs(p - 0.5) <= 1e-9)
+        h_agg["losses"] = sum(1 for p in h_pts if p < 0.5 - 1e-9)
+        h_agg["score_rate"] = round(sum(h_pts) / len(h_pts), 6) if h_pts else 0.0
+        by_hills[h_key] = h_agg
+
+    summary["wins"] = wins
+    summary["draws"] = draws
+    summary["losses"] = losses
+    summary["score_rate"] = round(score_rate, 6)
+    summary["score_rate_ci95"] = ci95
+    summary["score_rate_ci95_method"] = ci_method
+    summary["rank_pct_ci95"] = [round(ci95[0] * 100.0, 2), round(ci95[1] * 100.0, 2)]
+    summary["by_hills"] = by_hills
+    return summary
 
 
 def aggregate_live_evaluation(
@@ -608,10 +920,12 @@ def aggregate_live_evaluation(
     candidate_names: list[str],
     gate_cfg: GateConfig,
     h2h_meta: list[dict[str, Any]] | None = None,
+    memory_cap_checks: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     by_match_id = {r["match_id"]: r for r in frame_metrics}
     board_by_id = {b.map_id: b for b in boards}
     all_models = [baseline_name] + [c for c in candidate_names if c != baseline_name]
+    trial_seats = {mt["trial_key"]: int(mt["players"]) for mt in trial_meta}
 
     per_model_all: dict[str, list[dict[str, Any]]] = defaultdict(list)
     per_model_by_trial: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
@@ -680,6 +994,16 @@ def aggregate_live_evaluation(
             },
         }
 
+    direct_h2h: dict[str, Any] = {}
+    if h2h_meta:
+        h2h_by_cand: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+        for hm in h2h_meta:
+            rec = by_match_id[hm["match_id"]]
+            c_seat = next(s for s in rec["seats"] if int(s["seat"]) == int(hm["candidate_seat"]))
+            h2h_by_cand[hm["candidate"]].append((hm, c_seat))
+        for cand, entries in sorted(h2h_by_cand.items()):
+            direct_h2h[cand] = _aggregate_h2h_entries(entries, board_by_id=board_by_id, turn_ms=gate_cfg.turn_ms)
+
     comparisons: dict[str, Any] = {}
     for cand in candidate_names:
         if cand == baseline_name:
@@ -687,24 +1011,20 @@ def aggregate_live_evaluation(
         comparisons[cand] = {
             "vs_baseline": baseline_name,
             "paired_overall": compute_paired_comparison(
-                per_model_by_trial[cand], per_model_by_trial[baseline_name]
+                per_model_by_trial[cand],
+                per_model_by_trial[baseline_name],
+                trial_seats=trial_seats,
             ),
             "acceptance": evaluate_acceptance_gates(
-                models_report[cand], models_report[baseline_name], gate_cfg
+                models_report[cand],
+                models_report[baseline_name],
+                gate_cfg,
+                cand_h2h=direct_h2h.get(cand),
+                memory_cap_check=(memory_cap_checks or {}).get(cand),
             ),
         }
 
-    direct_h2h: dict[str, Any] = {}
-    if h2h_meta:
-        h2h_by_cand: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for hm in h2h_meta:
-            rec = by_match_id[hm["match_id"]]
-            c_seat = next(s for s in rec["seats"] if int(s["seat"]) == int(hm["candidate_seat"]))
-            h2h_by_cand[hm["candidate"]].append(c_seat)
-        for cand, items in sorted(h2h_by_cand.items()):
-            direct_h2h[cand] = aggregate_seat_metrics(items, turn_ms=gate_cfg.turn_ms)
-
-    return {
+    report: dict[str, Any] = {
         "baseline": baseline_name,
         "candidates": candidate_names,
         "seat_weights": used_weights,
@@ -713,18 +1033,21 @@ def aggregate_live_evaluation(
         "comparisons": comparisons,
         "direct_h2h_2p": direct_h2h,
     }
+    if memory_cap_checks is not None:
+        report["memory_cap_checks"] = memory_cap_checks
+    return report
 
 
 def print_summary(report: dict[str, Any]) -> None:
     base = report["baseline"]
     print("\n================ 线上赛季分布 OOD 基准评测汇总 (非内战配对) ================")
     print(f"棋盘数: {report['boards_evaluated']} | 天梯席位权重: {report['seat_weights']} | 基准模型: {base}")
-    print("-" * 100)
+    print("-" * 116)
     print(
         f"{'模型':<14} {'加权名次%':<10} {'2p%':<8} {'4p%':<8} {'6p%':<8} "
-        f"{'1h%':<8} {'2h%':<8} {'3h%':<8} {'HOLD%':<7} {'占穴HOLD%':<10} {'阻塞%':<7} {'峰值ms':<7}"
+        f"{'1h%':<8} {'2h%':<8} {'3h%':<8} {'HOLD%':<7} {'占穴HOLD%':<10} {'阻塞%':<7} {'友碰%':<7} {'峰值ms':<7}"
     )
-    print("-" * 100)
+    print("-" * 116)
     for m, mrep in report["models"].items():
         ov = mrep["overall"]
         s2 = mrep["by_seat"].get("2p", {}).get("rank_pct", float("nan"))
@@ -738,8 +1061,31 @@ def print_summary(report: dict[str, Any]) -> None:
             f"{m:<14} {mrep['weighted_live_rank_pct']:<10.2f} {fmt(s2):<8} {fmt(s4):<8} {fmt(s6):<8} "
             f"{fmt(h1):<8} {fmt(h2):<8} {fmt(h3):<8} "
             f"{ov['hold_rate'] * 100.0:<7.2f} {ov['on_own_hill_hold_rate'] * 100.0:<10.2f} "
-            f"{ov['blocked_rate'] * 100.0:<7.2f} {ov['max_infer_ms']:<7.1f}"
+            f"{ov['blocked_rate'] * 100.0:<7.2f} {ov.get('friendly_collision_rate', 0.0) * 100.0:<7.3f} "
+            f"{ov['max_infer_ms']:<7.1f}"
         )
+
+    if report.get("direct_h2h_2p"):
+        print("\n---------------- 2p 直接双向 H2H 对抗汇总 ----------------")
+        for cand, h2h in report["direct_h2h_2p"].items():
+            ci = h2h.get("rank_pct_ci95", [0.0, 0.0])
+            print(
+                f"  {cand} vs {base} (n={h2h['n']}): W-D-L={h2h.get('wins', 0)}-{h2h.get('draws', 0)}-{h2h.get('losses', 0)} | "
+                f"score_rate={h2h['rank_pct']:.2f}% (95%CI={ci}) | "
+                f"razed/lost={h2h['hills_razed']}/{h2h['hills_lost']} | K/D={h2h['kd_ratio']:.3f} | "
+                f"阻塞={h2h['blocked_rate'] * 100.0:.3f}% | 占穴HOLD={h2h['on_own_hill_hold_rate'] * 100.0:.2f}% | "
+                f"峰值={h2h['max_infer_ms']:.1f}ms"
+            )
+
+    if report.get("memory_cap_checks"):
+        print("\n---------------- 记忆配额与往返核验 (--check-memory-cap) ----------------")
+        for cand, chk in report["memory_cap_checks"].items():
+            rt = chk.get("round_trip") or {}
+            print(
+                f"  {cand}: pass={chk['pass']} | bytes_at_max={chk.get('bytes_at_max')} | "
+                f"cell_bytes={chk.get('cell_bytes')} | verdict={chk.get('verdict')} | "
+                f"round_trip={rt.get('checked')}/{rt.get('failed')}"
+            )
 
     print("\n================ 候选模型对比基线裁决 (PASS / FAIL) ================")
     for cand, comp in report["comparisons"].items():
@@ -748,10 +1094,12 @@ def print_summary(report: dict[str, Any]) -> None:
         print(
             f"  {cand} vs {base}: {acc['verdict']} | "
             f"配对胜平负={pr['candidate_better']}-{pr['tie']}-{pr['baseline_better']} "
-            f"(均差={pr['mean_delta_pp']:+.2f} pp, 95%CI={pr['ci95_pp']}) | "
+            f"(加权均差={pr.get('weighted_mean_delta_pp', pr['mean_delta_pp']):+.2f} pp, "
+            f"95%CI={pr.get('weighted_ci95_pp', pr['ci95_pp'])}; "
+            f"等权均差={pr['mean_delta_pp']:+.2f} pp) | "
             f"未通过门禁={acc['failed_gates']}"
         )
-    print("=" * 100)
+    print("=" * 116)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -772,7 +1120,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--trials-2p-per-opp", type=int, default=1, help="2p 每图每对手配对轮次（默认 1）")
     ap.add_argument("--trials-multiseat", type=int, default=2, help="4p/6p 每图配对试验次数（默认 2）")
     ap.add_argument("--max-maps-per-seat", type=int, default=None, help="可选按席位限制评测棋盘数量（用于快速冒烟测试）")
-    ap.add_argument("--include-h2h", action="store_true", help="附加运行 2p 候选与基线直接双向 H2H（独立报告）")
+    ap.add_argument("--include-h2h", action="store_true", help="附加运行 2p 候选与基线直接双向 H2H")
+    ap.add_argument("--require-h2h-win", action="store_true", help="要求 direct_h2h_2p 得分率严格大于 50%%（须与 --include-h2h 同用）")
+    ap.add_argument("--check-memory-cap", action="store_true", help="对每个候选模型执行 tinybrains check 记忆配额与往返校验")
+    ap.add_argument("--memory-flat-bytes", type=int, default=102400, help="--check-memory-cap 传入的固定记忆预算字节数（默认 102400）")
+    ap.add_argument("--memory-cell-bytes", type=int, default=1, help="--check-memory-cap 传入的单格记忆预算字节数（默认 1）")
     ap.add_argument("--max-slice-drop-pp", type=float, default=0.0, help="各席位与多蚁穴分片允许相对基线的最大回退百分点（默认 0.0）")
     ap.add_argument("--max-own-hill-hold", type=float, default=0.05, help="己方蚁穴驻留 HOLD 率上限门禁（默认 0.05）")
     ap.add_argument("--max-hold", type=float, default=0.08, help="全图总体 HOLD 率上限门禁（默认 0.08）")
@@ -787,24 +1139,42 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = build_parser().parse_args(argv)
+    if args.require_h2h_win and not args.include_h2h:
+        raise ValueError("启用 --require-h2h-win 时必须同时传入 --include-h2h")
+
     baseline_dir = args.baseline or (args.models_root / "exp033")
     base_spec = load_model_spec(baseline_dir)
     cand_specs = [load_model_spec(p) for p in args.candidates]
 
     evaluated: list[ModelSpec] = [base_spec]
-    seen_names = {base_spec.name}
+    seen_names: dict[str, Path] = {base_spec.name: base_spec.weights}
     for cs in cand_specs:
-        if cs.name not in seen_names:
-            evaluated.append(cs)
-            seen_names.add(cs.name)
+        if cs.name in seen_names:
+            raise ValueError(
+                f"检测到重复的模型名称 '{cs.name}': {cs.weights} 与 {seen_names[cs.name]} 冲突；"
+                "请使用不同的目录名区分候选与基线模型"
+            )
+        evaluated.append(cs)
+        seen_names[cs.name] = cs.weights
 
     opponents = resolve_opponents(
         opponent_names=DEFAULT_OPPONENTS,
         models_root=args.models_root,
         starter_root=args.starter_root,
         explicit_specs=args.opponents,
-        exclude_names=seen_names,
+        exclude_names=set(seen_names.keys()),
     )
+
+    memory_cap_checks: dict[str, dict[str, Any]] | None = None
+    if args.check_memory_cap:
+        memory_cap_checks = {}
+        for cs in cand_specs:
+            memory_cap_checks[cs.name] = check_model_memory_cap(
+                cs,
+                registry=args.registry,
+                flat_bytes=args.memory_flat_bytes,
+                cell_bytes=args.memory_cell_bytes,
+            )
 
     board_cache = args.replays_dir.parent / "_board_cache"
     boards = load_board_catalog(args.maps, cache_dir=board_cache, max_maps_per_seat=args.max_maps_per_seat)
@@ -839,6 +1209,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         max_slice_drop_pp=args.max_slice_drop_pp,
         max_own_hill_hold=args.max_own_hill_hold,
         max_hold=args.max_hold,
+        require_h2h_win=args.require_h2h_win,
     )
     report = aggregate_live_evaluation(
         frame_metrics=frame_metrics,
@@ -848,6 +1219,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         candidate_names=[c.name for c in cand_specs],
         gate_cfg=gate_cfg,
         h2h_meta=h2h_meta,
+        memory_cap_checks=memory_cap_checks,
     )
     report["metadata"] = {
         "maps_source": str(args.maps.resolve()),
