@@ -251,12 +251,21 @@ N_MEMORY = len(MEMORY)
 MEMORY_SOURCES: tuple[int, ...] = tuple(
     next(i for i, p in enumerate(PLANES) if p.name == m.source) for m in MEMORY
 )
+WAVEFRONT_N_MEMORY: int = 6
+WAVEFRONT_MEMORY_NAMES: tuple[str, ...] = (
+    "food_seen",
+    "hill_foe_seen",
+    "recency",
+    "phi_hill_foe",
+    "phi_food",
+    "phi_frontier",
+)
 # `PLANES` 中可见性掩码（visible）平面的通道索引，用于条件选择更新记忆。
 VIS_SOURCE: int = 6
 assert PLANES[VIS_SOURCE].name == "visible", f"VIS_SOURCE {VIS_SOURCE} must point to 'visible'"
 
 
-def memory_adapter(size) -> dict:
+def memory_adapter(size, planes: int = N_MEMORY) -> dict:
     """`memory_in` 适配器：计算图在上一回合写入的记忆，第 0 回合为全零。
 
     `{"tensor": [{"var": "memory"}]}` 将传递的张量按照输出声明的数据类型和形状原样传递，
@@ -266,7 +275,7 @@ def memory_adapter(size) -> dict:
         "if": [
             var("memory"),
             {"tensor": [var("memory")]},
-            {"zeros": [{"merge": [[1, N_MEMORY], size]}, DTYPE]},
+            {"zeros": [{"merge": [[1, int(planes)], size]}, DTYPE]},
         ]
     }
 

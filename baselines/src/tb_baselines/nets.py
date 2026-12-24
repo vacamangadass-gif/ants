@@ -44,7 +44,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .planes import ANT_MEMORY, MEMORY_SOURCES, N_MEMORY, N_MOVES, N_PLANES
+from .planes import (ANT_MEMORY, MEMORY_SOURCES, N_MEMORY, N_MOVES, N_PLANES,
+                     WAVEFRONT_N_MEMORY)
 
 
 def wrap(x: torch.Tensor, k: int) -> torch.Tensor:
@@ -207,6 +208,128 @@ class PerCell(nn.Module):
         return self.head(self.features(board.float()))
 
 
+def _shift_4nbr_outgoing(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """分别沿 H/W 单轴执行 1 格环面移位，返回 N/E/S/W 四个出向邻格张量。"""
+    xh = torch.cat([x[..., -1:, :], x, x[..., :1, :]], dim=-2)
+    xw = torch.cat([x[..., -1:], x, x[..., :1]], dim=-1)
+    return xh[..., :-2, :], xw[..., 2:], xh[..., 2:, :], xw[..., :-2]
+
+
+class PerBlockResTrunk(nn.Module):
+    """按块各自执行环面填充的残差空洞主干网络（Option A：3x3 stem + blocks 个 3x3 残差块）。
+
+    每个残差块仅按自身空洞率 `d_i <= 8` 进行环绕填充，因此即使 `blocks >= 5`（总感受野 `reach > 24`）
+    也不会在最小 `24x24` 棋盘上触发切片截断，同时显著减少浅层特征图空间尺寸与 `tract` 推理耗时。
+    """
+
+    def __init__(self, channels: int, blocks: int, planes: int = N_PLANES, moves: int = N_MOVES,
+                 dilate: bool = True):
+        super().__init__()
+        self.channels = channels
+        self.dilations = doubling(blocks + 1) if dilate else [1] * (blocks + 1)
+        self.stem = nn.Conv2d(planes, channels, 3, padding=0, dilation=self.dilations[0])
+        self.blocks = nn.ModuleList([
+            nn.Conv2d(channels, channels, 3, padding=0, dilation=d)
+            for d in self.dilations[1:]
+        ])
+        self.mix = nn.Conv2d(channels, channels, 1)
+        self.head = nn.Conv2d(channels, moves, 1)
+
+    @property
+    def reach(self) -> int:
+        return sum(self.dilations)
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.relu(self.stem(wrap(x, self.dilations[0])))
+        for conv, d in zip(self.blocks, self.dilations[1:]):
+            y = y + F.relu(conv(wrap(y, d)))
+        return F.relu(self.mix(y))
+
+    def forward(self, board: torch.Tensor) -> torch.Tensor:
+        return self.head(self.features(board.float()))
+
+
+def apply_board_action_masks(logits: torch.Tensor, board: torch.Tensor) -> torch.Tensor:
+    """对进入水域或食物格的方向施加 `-1e4` 屏蔽，并在己方蚁穴存在可通行邻格时对原地驻留施加 `-20.0` 惩罚。"""
+    water_or_food = ((board[:, 3:4] != 0) | (board[:, 2:3] != 0)).float()
+    b_n, b_e, b_s, b_w = _shift_4nbr_outgoing(water_or_food)
+    zeros = torch.zeros_like(water_or_food)
+    masked = logits + torch.cat([b_n, b_e, b_s, b_w, zeros], dim=1) * (-1e4)
+    all_blocked = b_n * b_e * b_s * b_w
+    on_own_hill = (board[:, 4:5] != 0)
+    unblock_stay = on_own_hill & (all_blocked == 0.0)
+    stay_pen = torch.where(unblock_stay, torch.full_like(water_or_food, -20.0), zeros)
+    return masked + torch.cat([zeros, zeros, zeros, zeros, stay_pen], dim=1)
+
+
+def arbitrate_policy_logits(logits: torch.Tensor, board: torch.Tensor, rounds: int = 3) -> torch.Tensor:
+    """纯 ONNX 白名单算子实现的多轮空间碰撞仲裁器（`STAY > N > E > S > W`，无魔法 epsilon）。
+
+    仅活跃己方蚂蚁（`board[:, 0:1] != 0`）参与目标格竞争；`STAY` 拥有绝对驻留主权，
+    移动蚂蚁按当前最大 logit 竞争目标格，落败方向施加 `-1e4` 并保留 `STAY` 合法以退避或改道，
+    同时允许双蚁各自移入对方原位（合法对向换位不被阻断）。
+    """
+    if rounds <= 0:
+        return logits
+    has_ant_f = (board[:, 0:1] != 0).float()
+    cur = logits
+    zeros_1 = torch.zeros_like(has_ant_f)
+    for _ in range(rounds):
+        l0, l1, l2, l3, l4 = cur[:, 0:1], cur[:, 1:2], cur[:, 2:3], cur[:, 3:4], cur[:, 4:5]
+        max_l = torch.maximum(torch.maximum(torch.maximum(l0, l1), torch.maximum(l2, l3)), l4)
+        eq_5 = torch.eq(cur, max_l).float()
+        # 与 argmax 顺序（N -> E -> S -> W -> STAY）一致地提取唯一当前选中动作
+        c0 = eq_5[:, 0:1] * has_ant_f
+        rem = has_ant_f - c0
+        c1 = eq_5[:, 1:2] * rem
+        rem = rem - c1
+        c2 = eq_5[:, 2:3] * rem
+        rem = rem - c2
+        c3 = eq_5[:, 3:4] * rem
+        c4 = rem - c3
+
+        # 分别沿 H/W 单轴移位打包后的 [方向请求, 优先级] 到目标格
+        ns_p = torch.cat([c0, c2, max_l], dim=1)
+        ew_p = torch.cat([c1, c3, max_l], dim=1)
+        xh = torch.cat([ns_p[..., -1:, :], ns_p, ns_p[..., :1, :]], dim=-2)
+        xw = torch.cat([ew_p[..., -1:], ew_p, ew_p[..., :1]], dim=-1)
+        in_cn, in_pn = xh[:, 0:1, 2:, :], xh[:, 2:3, 2:, :]
+        in_cs, in_ps = xh[:, 1:2, :-2, :], xh[:, 2:3, :-2, :]
+        in_ce, in_pe = xw[:, 0:1, :, :-2], xw[:, 2:3, :, :-2]
+        in_cw, in_pw = xw[:, 1:2, :, 2:], xw[:, 2:3, :, 2:]
+
+        in_c4 = torch.cat([in_cn, in_ce, in_cs, in_cw], dim=1)
+        in_p4 = torch.cat([in_pn, in_pe, in_ps, in_pw], dim=1)
+        floor_p = torch.minimum(torch.minimum(in_pn, in_pe), torch.minimum(in_ps, in_pw)) - 1.0
+        sp_4 = torch.where(in_c4 > 0.5, in_p4, floor_p)
+        best_p = torch.maximum(torch.maximum(sp_4[:, 0:1], sp_4[:, 1:2]), torch.maximum(sp_4[:, 2:3], sp_4[:, 3:4]))
+
+        # STAY 拥有目标格主权（1 - c4），移动方向按 N > E > S > W 严格词典序仲裁
+        cand_4 = torch.eq(sp_4, best_p).float() * in_c4 * (1.0 - c4)
+        wn = cand_4[:, 0:1]
+        rw = 1.0 - wn
+        we = cand_4[:, 1:2] * rw
+        rw = rw - we
+        ws = cand_4[:, 2:3] * rw
+        ww = cand_4[:, 3:4] * (rw - ws)
+
+        # 将目标格获胜标记映射回各移动蚂蚁的源格，屏蔽落败方向
+        wns = torch.cat([wn, ws], dim=1)
+        wew = torch.cat([we, ww], dim=1)
+        wh = torch.cat([wns[..., -1:, :], wns, wns[..., :1, :]], dim=-2)
+        ww_pad = torch.cat([wew[..., -1:], wew, wew[..., :1]], dim=-1)
+        src_win_4 = torch.cat([
+            wh[:, 0:1, :-2, :],
+            ww_pad[:, 0:1, :, 2:],
+            wh[:, 1:2, 2:, :],
+            ww_pad[:, 1:2, :, :-2],
+        ], dim=1)
+        c_dir = torch.cat([c0, c1, c2, c3], dim=1)
+        lose_dir = c_dir * (1.0 - src_win_4)
+        cur = cur + torch.cat([lose_dir, zeros_1], dim=1) * (-1e4)
+    return cur
+
+
 class WithMemory(nn.Module):
     """读取棋盘及座位记忆，并将更新后的记忆写回的主干网络包装器。
 
@@ -221,6 +344,7 @@ class WithMemory(nn.Module):
 
     memory_ports = True     # 导出时在 `board` 和 `policy` 旁附带 `memory_in` 与 `memory`
     memory_kind = "where"
+    memory_planes = N_MEMORY
 
     def __init__(self, trunk: nn.Module, mode: str = "where"):
         super().__init__()
@@ -251,6 +375,97 @@ class WithMemory(nn.Module):
         return self.trunk.head(f), self.write(f, board, memory_in)
 
 
+class GeodesicWavefrontMemory(nn.Module):
+    """零参数、零训练/推理偏差的 ONNX 原生 6 通道测地波前与探索记忆模块。
+
+    每回合在主干前先更新离散持久化锚点（`food_seen`, `hill_foe_seen`）与探索新鲜度（`recency`），
+    再在 `explored & ~water` 上执行 `k_steps` 次 4 邻域 Bellman-Ford 波前扩散（`phi_hill_foe`, `phi_food`, `phi_frontier`），
+    主干读取刚更新的 `int8` 状态，推演期额外运行 `(water|food)` 屏蔽与多轮空间碰撞仲裁。
+    """
+
+    memory_ports = True
+    memory_kind = "wavefront"
+    memory_planes = WAVEFRONT_N_MEMORY
+
+    def __init__(self, trunk: nn.Module, k_steps: int = 8, arbitrate_rounds: int = 3):
+        super().__init__()
+        self.trunk = trunk
+        self.channels = trunk.channels
+        self.k_steps = int(k_steps)
+        self.arbitrate_rounds = int(arbitrate_rounds)
+        self.register_buffer("deltas", torch.tensor([1.0, 4.0, 2.0], dtype=torch.float32).view(1, 3, 1, 1))
+
+    def step_memory_i8(self, board: torch.Tensor, memory_in: torch.Tensor) -> torch.Tensor:
+        """从 `(board, memory_in)` 确定性推进下一回合 `int8 [B, 6, H, W]` 记忆状态。"""
+        bf = board.float()
+        mf = memory_in.float()
+        vis = (board[:, 6:7] != 0)
+        not_water = (board[:, 3:4] == 0)
+
+        food_seen = torch.where(vis, bf[:, 2:3], mf[:, 0:1])
+        hill_foe_seen = torch.where(vis, bf[:, 5:6], mf[:, 1:2])
+
+        rec_prev = mf[:, 2:3]
+        rec_dec = torch.clamp(rec_prev - 1.0, min=1.0)
+        recency = torch.where(
+            vis,
+            torch.full_like(rec_prev, 127.0),
+            torch.where(rec_prev > 0.5, rec_dec, torch.zeros_like(rec_prev)),
+        )
+        explored = recency > 0.5
+        passable = explored & not_water
+
+        src_3 = torch.cat([hill_foe_seen > 0.5, food_seen > 0.5, ~explored], dim=1)
+        pass_3 = passable.expand(-1, 3, -1, -1)
+        deltas = self.deltas.to(dtype=bf.dtype, device=bf.device)
+        phi_3 = mf[:, 3:6]
+        zeros_3 = torch.zeros_like(phi_3)
+        full_3 = torch.full_like(phi_3, 127.0)
+        for _ in range(self.k_steps):
+            m_n, m_e, m_s, m_w = _shift_4nbr_outgoing(phi_3)
+            nbr_max = torch.maximum(torch.maximum(m_n, m_s), torch.maximum(m_e, m_w))
+            phi_3 = torch.where(src_3, full_3, torch.where(pass_3, torch.clamp(nbr_max - deltas, min=0.0), zeros_3))
+        return torch.cat([food_seen, hill_foe_seen, recency, phi_3], dim=1).to(torch.int8)
+
+    def forward_raw(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """更新记忆并运行主干与 `(water|food)` 动作屏蔽，不运行碰撞仲裁（供训练/PPO 对数概率计算）。"""
+        mem_next = self.step_memory_i8(board, memory_in)
+        mem_in_trunk = torch.cat([mem_next[:, 0:2].float(), mem_next[:, 2:6].float() / 127.0], dim=1)
+        f = self.trunk.features(torch.cat([board.float(), mem_in_trunk], dim=1))
+        logits = apply_board_action_masks(self.trunk.head(f), board)
+        return logits, mem_next
+
+    def forward(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, mem_next = self.forward_raw(board, memory_in)
+        if not self.training:
+            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+        return logits, mem_next
+
+
+class ArbitratedPolicyWrapper(nn.Module):
+    """为任意已训练策略模型（如 `WithMemory` 2 通道 `where` 模型）挂载 `(water|food)` 屏蔽与碰撞仲裁器。"""
+
+    def __init__(self, inner_model: nn.Module, arbitrate_rounds: int = 3):
+        super().__init__()
+        self.inner = inner_model
+        self.trunk = getattr(inner_model, "trunk", inner_model)
+        self.arbitrate_rounds = int(arbitrate_rounds)
+        self.memory_ports = getattr(inner_model, "memory_ports", False)
+        self.memory_kind = getattr(inner_model, "memory_kind", None)
+        self.memory_planes = getattr(inner_model, "memory_planes", N_MEMORY)
+
+    def forward(self, board: torch.Tensor, *rest: torch.Tensor):
+        if self.memory_ports:
+            logits, mem_out = self.inner(board, *rest)
+            logits = apply_board_action_masks(logits, board)
+            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+            return logits, mem_out
+        logits = self.inner(board)
+        logits = apply_board_action_masks(logits, board)
+        logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+        return logits
+
+
 class LearnedMemory(nn.Module):
     """记忆由计算图自主学习的主干网络：每回合根据座位所见和所记内容写入 `N_MEMORY` 个平面，
     与 `WithMemory` 一样以 `i8` 格式传递。
@@ -269,6 +484,7 @@ class LearnedMemory(nn.Module):
 
     memory_ports = True
     memory_kind = "learned"
+    memory_planes = N_MEMORY
 
     def __init__(self, trunk: nn.Module, planes: int = N_MEMORY):
         super().__init__()
@@ -296,6 +512,97 @@ class LearnedMemory(nn.Module):
     def forward(self, board: torch.Tensor, memory_in: torch.Tensor):
         f = self.trunk.features(torch.cat([board.float(), self.read(memory_in)], dim=1))
         return self.trunk.head(f), self.write(f, board, memory_in)
+
+
+class GeodesicWavefrontMemory(nn.Module):
+    """零参数、零训练/推理偏差的 ONNX 原生 6 通道测地波前与探索记忆模块。
+
+    每回合在主干前先更新离散持久化锚点（`food_seen`, `hill_foe_seen`）与探索新鲜度（`recency`），
+    再在 `explored & ~water` 上执行 `k_steps` 次 4 邻域 Bellman-Ford 波前扩散（`phi_hill_foe`, `phi_food`, `phi_frontier`），
+    主干读取刚更新的 `int8` 状态，推演期额外运行 `(water|food)` 屏蔽与多轮空间碰撞仲裁。
+    """
+
+    memory_ports = True
+    memory_kind = "wavefront"
+    memory_planes = WAVEFRONT_N_MEMORY
+
+    def __init__(self, trunk: nn.Module, k_steps: int = 8, arbitrate_rounds: int = 3):
+        super().__init__()
+        self.trunk = trunk
+        self.channels = trunk.channels
+        self.k_steps = int(k_steps)
+        self.arbitrate_rounds = int(arbitrate_rounds)
+        self.register_buffer("deltas", torch.tensor([1.0, 4.0, 2.0], dtype=torch.float32).view(1, 3, 1, 1))
+
+    def step_memory_i8(self, board: torch.Tensor, memory_in: torch.Tensor) -> torch.Tensor:
+        """从 `(board, memory_in)` 确定性推进下一回合 `int8 [B, 6, H, W]` 记忆状态。"""
+        bf = board.float()
+        mf = memory_in.float()
+        vis = (board[:, 6:7] != 0)
+        not_water = (board[:, 3:4] == 0)
+
+        food_seen = torch.where(vis, bf[:, 2:3], mf[:, 0:1])
+        hill_foe_seen = torch.where(vis, bf[:, 5:6], mf[:, 1:2])
+
+        rec_prev = mf[:, 2:3]
+        rec_dec = torch.clamp(rec_prev - 1.0, min=1.0)
+        recency = torch.where(
+            vis,
+            torch.full_like(rec_prev, 127.0),
+            torch.where(rec_prev > 0.5, rec_dec, torch.zeros_like(rec_prev)),
+        )
+        explored = recency > 0.5
+        passable = explored & not_water
+
+        src_3 = torch.cat([hill_foe_seen > 0.5, food_seen > 0.5, ~explored], dim=1)
+        pass_3 = passable.expand(-1, 3, -1, -1)
+        deltas = self.deltas.to(dtype=bf.dtype, device=bf.device)
+        phi_3 = mf[:, 3:6]
+        zeros_3 = torch.zeros_like(phi_3)
+        full_3 = torch.full_like(phi_3, 127.0)
+        for _ in range(self.k_steps):
+            m_n, m_e, m_s, m_w = _shift_4nbr_outgoing(phi_3)
+            nbr_max = torch.maximum(torch.maximum(m_n, m_s), torch.maximum(m_e, m_w))
+            phi_3 = torch.where(src_3, full_3, torch.where(pass_3, torch.clamp(nbr_max - deltas, min=0.0), zeros_3))
+        return torch.cat([food_seen, hill_foe_seen, recency, phi_3], dim=1).to(torch.int8)
+
+    def forward_raw(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """更新记忆并运行主干与 `(water|food)` 动作屏蔽，不运行碰撞仲裁（供训练/PPO 对数概率计算）。"""
+        mem_next = self.step_memory_i8(board, memory_in)
+        mem_in_trunk = torch.cat([mem_next[:, 0:2].float(), mem_next[:, 2:6].float() / 127.0], dim=1)
+        f = self.trunk.features(torch.cat([board.float(), mem_in_trunk], dim=1))
+        logits = apply_board_action_masks(self.trunk.head(f), board)
+        return logits, mem_next
+
+    def forward(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, mem_next = self.forward_raw(board, memory_in)
+        if not self.training:
+            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+        return logits, mem_next
+
+
+class ArbitratedPolicyWrapper(nn.Module):
+    """为任意已训练策略模型（如 `WithMemory` 2 通道 `where` 模型）挂载 `(water|food)` 屏蔽与碰撞仲裁器。"""
+
+    def __init__(self, inner_model: nn.Module, arbitrate_rounds: int = 3):
+        super().__init__()
+        self.inner = inner_model
+        self.trunk = getattr(inner_model, "trunk", inner_model)
+        self.arbitrate_rounds = int(arbitrate_rounds)
+        self.memory_ports = getattr(inner_model, "memory_ports", False)
+        self.memory_kind = getattr(inner_model, "memory_kind", None)
+        self.memory_planes = getattr(inner_model, "memory_planes", N_MEMORY)
+
+    def forward(self, board: torch.Tensor, *rest: torch.Tensor):
+        if self.memory_ports:
+            logits, mem_out = self.inner(board, *rest)
+            logits = apply_board_action_masks(logits, board)
+            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+            return logits, mem_out
+        logits = self.inner(board)
+        logits = apply_board_action_masks(logits, board)
+        logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+        return logits
 
 
 class PerAnt(nn.Module):
@@ -367,10 +674,20 @@ class PerAnt(nn.Module):
         return tuple(outputs)
 
 
-ARCHS = {"trunk": Trunk, "encdec": EncDec, "percell": PerCell}
+ARCHS = {"trunk": Trunk, "encdec": EncDec, "percell": PerCell, "res_trunk": PerBlockResTrunk}
 
-MEMORIES = {"where": WithMemory, "max": WithMemory, "learned": LearnedMemory}
-MEMORY_PLANES = {"where": N_MEMORY, "max": N_MEMORY, "learned": N_MEMORY}
+MEMORIES = {
+    "where": WithMemory,
+    "max": WithMemory,
+    "learned": LearnedMemory,
+    "wavefront": GeodesicWavefrontMemory,
+}
+MEMORY_PLANES = {
+    "where": N_MEMORY,
+    "max": N_MEMORY,
+    "learned": N_MEMORY,
+    "wavefront": WAVEFRONT_N_MEMORY,
+}
 ANT_PLANES = {"learned": ANT_MEMORY}
 
 

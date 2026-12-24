@@ -31,7 +31,7 @@ import torch
 from onnx import numpy_helper
 
 from . import adapters, nets
-from .planes import ANT_DTYPE, ANT_MEMORY, MEMORY, N_MEMORY, N_PLANES
+from .planes import ANT_DTYPE, ANT_MEMORY, MEMORY, N_MEMORY, N_PLANES, WAVEFRONT_N_MEMORY
 
 ROOT = Path(__file__).resolve().parents[2]
 OPSET = 17  # 位于部署环境支持的 13-19 范围之内，且与基准测试 fixture 一致
@@ -87,7 +87,8 @@ def to_onnx(trunk: torch.nn.Module, path: Path, planes: int = N_PLANES) -> None:
     axes = {"board": {0: "B", 2: "H", 3: "W"}, "policy": {0: "B", 2: "H", 3: "W"}}
     # 记忆模型在两个方向上各有两个端口，命名与生成的清单声明严格一致。记忆与棋盘一样采用 `i8`。
     if getattr(trunk, "memory_ports", False):
-        example += (torch.zeros(1, N_MEMORY, 128, 128, dtype=torch.int8),)
+        mem_planes = int(getattr(trunk, "memory_planes", N_MEMORY))
+        example += (torch.zeros(1, mem_planes, 128, 128, dtype=torch.int8),)
         inputs, outputs = inputs + ["memory_in"], outputs + ["memory"]
         axes |= {"memory_in": {0: "B", 2: "H", 3: "W"}, "memory": {0: "B", 2: "H", 3: "W"}}
     # 单蚁记忆会增加适配器的三个输入和单蚁输出行；蚂蚁轴设为动态轴，因为蚁群规模随时在变。
@@ -209,12 +210,19 @@ def cli() -> str:
     return found
 
 
-def verdict(model: Path, manifest: Path) -> dict:
+def verdict(
+    model: Path,
+    manifest: Path,
+    memory_flat_bytes: int | None = None,
+    memory_cell_bytes: int | None = None,
+) -> dict:
     """`tinybrains check --json`：节点自身的真实评估器与运行时，在参考测试集上运行。"""
-    r = subprocess.run(
-        [cli(), "check", str(model), str(manifest), "--json"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
+    cmd = [cli(), "check", str(model), str(manifest), "--json"]
+    if memory_flat_bytes is not None:
+        cmd.extend(["--memory-flat-bytes", str(int(memory_flat_bytes))])
+    if memory_cell_bytes is not None:
+        cmd.extend(["--memory-cell-bytes", str(int(memory_cell_bytes))])
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if not r.stdout.strip():
         raise SystemExit(f"tinybrains check 未产生任何输出：\n{r.stderr}")
     return json.loads(r.stdout)
@@ -336,11 +344,12 @@ def memory_row(metrics: dict) -> str:
     if not mem:
         return ""
     kind, ants = metrics.get("memory_kind"), metrics.get("ant_memory")
-    learned = {"learned": "计算图自学习"}
+    learned = {"learned": "计算图自学习", "wavefront": "ONNX测地波前与探索记忆"}
     carries = []
     if kind or not ants:
         what = learned.get(kind, ", ".join(m.name for m in MEMORY))
-        carries.append(f"`{N_MEMORY}` 个 `i8` 特征平面 ({what})")
+        mem_count = WAVEFRONT_N_MEMORY if kind == "wavefront" else N_MEMORY
+        carries.append(f"`{mem_count}` 个 `i8` 特征平面 ({what})")
     if ants:
         carries.append(f"每只蚂蚁对应一行包含 `{ANT_MEMORY}` 个 `{ANT_DTYPE}` 数值并按 ID 追踪 "
                        f"({learned.get(ants, ants)})")
@@ -385,7 +394,10 @@ def shape_of(trunk: torch.nn.Module) -> dict:
     此前几乎就发布了这样一个错误构件 —— 感受野修复之前的旧 `nano-bc` 紧挨着修复之后的新 `micro-bc`。
     将具体网络架构白纸黑字记录下来，使得此类问题能一目了然地被发现，而无需通过反推参数量来排查。
     """
-    stages = [m for m in trunk.modules() if type(m).__name__ == "Stage"]
+    stages = [
+        m for m in trunk.modules()
+        if type(m).__name__ == "Stage" or (hasattr(m, "reach") and hasattr(m, "dilations"))
+    ]
     inner = getattr(trunk, "trunk", trunk)
     kind = getattr(trunk, "memory_kind", None)
     ants = getattr(trunk, "ant_kind", None) if getattr(trunk, "ant_ports", False) else None
@@ -425,8 +437,17 @@ def recipe(weights: Path | None, argv: list[str]) -> str:
     return "\n".join(steps)
 
 
-def export(trunk: torch.nn.Module, name: str, out: Path, method: str, repro: str,
-           summary: str = "", notes: str = "") -> dict:
+def export(
+    trunk: torch.nn.Module,
+    name: str,
+    out: Path,
+    method: str,
+    repro: str,
+    summary: str = "",
+    notes: str = "",
+    memory_flat_bytes: int | None = None,
+    memory_cell_bytes: int | None = None,
+) -> dict:
     """执行全部导出流水线。若构件未能契合其规格等级则抛出异常中止。
 
     `repro` 为模型卡片中的 Reproduce 模块：记录重新生成该构件的完整命令序列。
@@ -442,7 +463,12 @@ def export(trunk: torch.nn.Module, name: str, out: Path, method: str, repro: str
         halve(model_path)
     shorten(model_path)
 
-    said = verdict(model_path, manifest_path)
+    said = verdict(
+        model_path,
+        manifest_path,
+        memory_flat_bytes=memory_flat_bytes,
+        memory_cell_bytes=memory_cell_bytes,
+    )
     problems = certify(name, said)
     metrics = report(name, said) | shape_of(trunk)
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
@@ -468,10 +494,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--blocks", type=int, default=None)
     ap.add_argument("--weights", type=Path, help=".pt 格式的权重字典；缺省时采用随机初始化")
     ap.add_argument("--memory", nargs="?", const="where", default=False,
-                    help="构建携带记忆的模型：`where`（默认）、`max`（消融）或 `learned`；"
+                    help="构建携带记忆的模型：`where`（默认）、`max`（消融）、`learned` 或 `wavefront`；"
                          "当权重中声明记忆时会自动从中读取")
     ap.add_argument("--ants", nargs="?", const="learned", default=False,
                     help="构建同时携带单蚁记忆的模型：`learned`；同样可从权重中自动读取")
+    ap.add_argument("--memory-flat-bytes", type=int, default=None,
+                    help="可选传递给 tinybrains check 的固定记忆字节上限")
+    ap.add_argument("--memory-cell-bytes", type=int, default=None,
+                    help="可选传递给 tinybrains check 的每格记忆字节上限")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--method", default="untrained")
     ap.add_argument("--repro", default=None,
@@ -497,7 +527,15 @@ def main(argv: list[str] | None = None) -> None:
     b = budget(a.cls)
     print(f"{a.cls}: {nets.policy_params(trunk):,} 个参数，"
           f"预算目标约为 {b['params_at_target']:,} 参数（在 {b['target_bytes']:,} 字节目标下）")
-    m = export(trunk, a.cls, a.out, a.method, a.repro or recipe(a.weights, argv))
+    m = export(
+        trunk,
+        a.cls,
+        a.out,
+        a.method,
+        a.repro or recipe(a.weights, argv),
+        memory_flat_bytes=a.memory_flat_bytes,
+        memory_cell_bytes=a.memory_cell_bytes,
+    )
     print(f"  S = {m['size_metric_bytes']:,} 字节，占 {a.cls} 上限的 {m['fill_of_cap']:.0%} "
           f"（设定目标为 {m['target_fraction']:.0%}）")
     print(f"  适配器算子数 {m['adapter_ops_max']:,} ops，推理耗时 {m['infer_us_max'] / 1000:.2f} ms "

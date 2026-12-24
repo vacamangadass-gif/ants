@@ -34,7 +34,8 @@ import json
 import sys
 
 from .planes import (ANT_DTYPE, ANT_MEMORY, DTYPE, N_MEMORY, N_MOVES, N_PLANES, PLANES,
-                     ant_cells_adapter, ant_ids_adapter, ant_planes_adapter, memory_adapter)
+                     WAVEFRONT_N_MEMORY, ant_cells_adapter, ant_ids_adapter, ant_planes_adapter,
+                     memory_adapter)
 
 ABI = "orion:model@1.0.0"
 
@@ -70,14 +71,19 @@ def manifest(name: str = "tb.baseline", version: str = "1", memory: bool | str =
     # 且通道顺序遵循游戏的动作定义（`planes.MOVES`）。
     outputs = [{"name": "policy", "dtype": "f32", "shape": [1, N_MOVES, "H", "W"]}]
     description = "A TinyBrains Ants entry: seven planes in, a per-cell policy out."
-    if mkind in ("where", "max", "learned"):
-        # 记忆与棋盘一样采用 `i8`：两个 0/1 平面，按每个单元格 2 字节计费。
-        shape = [1, N_MEMORY, "H", "W"]
+    if mkind in ("where", "max", "learned", "wavefront"):
+        # 记忆与棋盘一样采用 `i8`：where/max/learned 为 2 通道，wavefront 为 6 通道。
+        mem_planes = WAVEFRONT_N_MEMORY if mkind == "wavefront" else N_MEMORY
+        shape = [1, mem_planes, "H", "W"]
         inputs.append({"name": "memory_in", "dtype": DTYPE, "shape": shape,
-                       "adapter": memory_adapter({"var": "size"})})
+                       "adapter": memory_adapter({"var": "size"}, planes=mem_planes)})
         outputs.append({"name": "memory", "dtype": DTYPE, "shape": shape})
-        description = ("A TinyBrains Ants entry: seven planes and a two-plane memory in, "
-                       "a per-cell policy and the memory out.")
+        if mkind == "wavefront":
+            description = ("A TinyBrains Ants entry: seven planes and a six-plane wavefront memory in, "
+                           "a per-cell policy and the memory out.")
+        else:
+            description = ("A TinyBrains Ants entry: seven planes and a two-plane memory in, "
+                           "a per-cell policy and the memory out.")
     elif mkind:
         raise ValueError(f"no memory '{mkind}'")
     if akind:
