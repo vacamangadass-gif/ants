@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -17,9 +18,10 @@ import onnxruntime as ort
 import torch
 
 from . import nets
+from .collect import update_explored_from_obs
 from .env import Env, Step, orders_from_indices
 from .export import classes
-from .planes import MEMORY, encode, encode_memory, remember
+from .planes import MEMORY, N_MEMORY, encode, encode_memory, remember
 from .teacher import CompoundTeacher, TacticalLocalTeacher, Teacher, known
 
 STRIDE = 100_000
@@ -33,7 +35,12 @@ def build_teacher_by_name(teacher: str = "default", hill_lead: int = 6):
         return CompoundTeacher(hill_lead=hill_lead)
     if teacher == "tactical":
         return TacticalLocalTeacher(hill_lead=hill_lead)
-    raise ValueError(f"unknown teacher: {teacher!r}; expected 'default', 'compound' or 'tactical'")
+    if teacher == "tactical_v2":
+        from .tactical_v2_teacher import TacticalV2Teacher
+        return TacticalV2Teacher(hill_lead=hill_lead)
+    raise ValueError(
+        f"unknown teacher: {teacher!r}; expected 'default', 'compound', 'tactical' or 'tactical_v2'"
+    )
 
 
 # ==============================================================================
@@ -59,6 +66,7 @@ class InformationAlignmentGate:
     def __init__(self, teacher: Teacher | None = None, hill_lead: int = 6):
         self.teacher = teacher if teacher is not None else Teacher(hill_lead=hill_lead)
         self.hill_lead = hill_lead
+        self._accepts_explored = "explored" in inspect.signature(self.teacher.orders).parameters
 
     def validate_obs(self, obs: dict[str, Any]) -> None:
         """Validate observation against whitelist and structural requirements."""
@@ -97,7 +105,12 @@ class InformationAlignmentGate:
                 f"InformationAlignmentGate rejected memory! Unauthorized memory keys: {sorted(extra)}"
             )
 
-    def label(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> tuple[np.ndarray, str]:
+    def label(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, str]:
         """Validate observation and memory, then compute teacher's corrective order.
 
         Returns:
@@ -112,13 +125,21 @@ class InformationAlignmentGate:
             return np.zeros(0, dtype=np.int64), ""
 
         water, seen = known(obs)
-        moves = self.teacher.orders(obs, water, seen, memory)
+        if self._accepts_explored:
+            moves = self.teacher.orders(obs, water, seen, memory, explored=explored)
+        else:
+            moves = self.teacher.orders(obs, water, seen, memory)
         order = orders_from_indices(moves, [mine_count])[0]
         return moves, order
 
-    def query(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> np.ndarray:
+    def query(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Query Teacher Oracle under strict local information alignment. Returns move indices array."""
-        moves, _ = self.label(obs, memory)
+        moves, _ = self.label(obs, memory, explored=explored)
         return moves
 
 
@@ -138,6 +159,8 @@ class StudentDriver:
         cls: str | None = None,
         channels: int | None = None,
         blocks: int | None = None,
+        arch: str | None = None,
+        memory: str | bool = "where",
     ):
         if device is None:
             self.device = torch.device("cpu")
@@ -146,29 +169,93 @@ class StudentDriver:
         else:
             self.device = device
 
+        ckpt = None
+        if weights_path is not None:
+            ckpt = torch.load(weights_path, map_location=self.device, weights_only=True)
+
         if spec is not None:
             resolved_spec = dict(spec)
         else:
-            base_cls = cls if cls is not None else "nano"
+            base_cls = cls
+            if base_cls is None and isinstance(ckpt, dict) and ckpt.get("class") in classes():
+                base_cls = str(ckpt["class"])
+            base_cls = base_cls if base_cls is not None else "nano"
             resolved_spec = dict(classes()[base_cls])
+            if isinstance(ckpt, dict) and isinstance(ckpt.get("spec"), dict):
+                ckpt_spec = ckpt["spec"]
+                if arch is None and "arch" in ckpt_spec:
+                    resolved_spec["arch"] = ckpt_spec["arch"]
+                if channels is None and "channels" in ckpt_spec:
+                    resolved_spec["channels"] = int(ckpt_spec["channels"])
+                if blocks is None and "blocks" in ckpt_spec:
+                    resolved_spec["blocks"] = int(ckpt_spec["blocks"])
+        if arch is not None:
+            resolved_spec["arch"] = arch
         if channels is not None:
             resolved_spec["channels"] = int(channels)
         if blocks is not None:
             resolved_spec["blocks"] = int(blocks)
-        if resolved_spec.get("arch") in ("trunk", "percell"):
+        if resolved_spec.get("arch") in ("trunk", "percell", "res_trunk"):
             resolved_spec.pop("stride", None)
         self.spec = resolved_spec
-        self.model = nets.build(self.spec, memory="where").to(self.device)
 
-        if weights_path is not None:
-            ckpt = torch.load(weights_path, map_location=self.device)
+        resolved_memory = memory
+        if isinstance(ckpt, dict) and ckpt.get("memory") in ("wavefront", "max", "learned"):
+            if resolved_memory == "where":
+                resolved_memory = ckpt["memory"]
+
+        self.model = nets.build(self.spec, memory=resolved_memory).to(self.device)
+        if ckpt is not None:
             state_dict = ckpt["trunk"] if (isinstance(ckpt, dict) and "trunk" in ckpt) else ckpt
             self.model.load_state_dict(state_dict)
 
         self.model.eval()
-        self.model.memory_kind = "where"
+        self.memory_mode: str = getattr(self.model, "memory_kind", None) or (
+            resolved_memory if isinstance(resolved_memory, str) else "where"
+        )
+        self.memory_planes: int = int(getattr(self.model, "memory_planes", N_MEMORY))
 
-    def act(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> tuple[str, list[int]]:
+    def _init_model_mem(self, rows: int, cols: int) -> torch.Tensor:
+        return torch.zeros((1, self.memory_planes, rows, cols), dtype=torch.int8, device=self.device)
+
+    def act_with_memory(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        model_memory: torch.Tensor | None = None,
+    ) -> tuple[str, list[int], torch.Tensor]:
+        """执行单席位前向并返回 `(order_str, actions, mem_next)`，保留真实 int8 状态转移。"""
+        rows, cols = int(obs["size"][0]), int(obs["size"][1])
+        mine = obs.get("mine", [])
+        with torch.no_grad():
+            b_np = encode(obs)
+            board_t = torch.from_numpy(b_np).to(self.device)
+            if self.memory_mode == "wavefront":
+                mem_t = (
+                    model_memory.to(self.device)
+                    if (model_memory is not None and tuple(model_memory.shape[2:]) == (rows, cols))
+                    else self._init_model_mem(rows, cols)
+                )
+            else:
+                mem_t = torch.from_numpy(encode_memory(memory, (rows, cols))).to(self.device)
+
+            logits, mem_next = self.model(board_t, mem_t)
+            if not mine:
+                return "", [], mem_next.detach()
+            rr = torch.tensor([r for r, c in mine], dtype=torch.long, device=self.device)
+            cc = torch.tensor([c for r, c in mine], dtype=torch.long, device=self.device)
+            ant_logits = logits[0][:, rr, cc].T  # [num_ants, 5]
+            seat_moves = ant_logits.argmax(dim=-1).cpu().numpy()
+            actions = [int(a) for a in seat_moves]
+            order_str = orders_from_indices(seat_moves, [len(mine)])[0]
+            return order_str, actions, mem_next.detach()
+
+    def act(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        model_memory: torch.Tensor | None = None,
+    ) -> tuple[str, list[int]]:
         """Compute action string and action index list for a single observation.
 
         Returns:
@@ -178,29 +265,14 @@ class StudentDriver:
         mine = obs.get("mine", [])
         if not mine:
             return "", []
-
-        with torch.no_grad():
-            rows, cols = obs["size"]
-            b_np = encode(obs)
-            board_t = torch.from_numpy(b_np).to(self.device)
-
-            mem_np = encode_memory(memory, (rows, cols))
-            mem_t = torch.from_numpy(mem_np).to(self.device)
-
-            logits, _ = self.model(board_t, mem_t)
-
-            rr = torch.tensor([r for r, c in mine], dtype=torch.long, device=self.device)
-            cc = torch.tensor([c for r, c in mine], dtype=torch.long, device=self.device)
-            ant_logits = logits[0][:, rr, cc].T  # [num_ants, 5]
-            seat_moves = ant_logits.argmax(dim=-1).cpu().numpy()
-            actions = [int(a) for a in seat_moves]
-            order_str = orders_from_indices(seat_moves, [len(mine)])[0]
-            return order_str, actions
+        order_str, actions, _ = self.act_with_memory(obs, memory=memory, model_memory=model_memory)
+        return order_str, actions
 
     def predict_step(
         self,
         step: Step,
         student_memory: dict[tuple[int, int], dict[str, Any]],
+        model_memory_by_seat: dict[tuple[int, int], torch.Tensor] | None = None,
     ) -> tuple[list[str], list[np.ndarray]]:
         """Compute student actions across all active seats in Step.
 
@@ -214,19 +286,33 @@ class StudentDriver:
 
         with torch.no_grad():
             for g in step.groups:
-                mem_planes = []
-                for idx in g.indices:
-                    s = step.seats[idx]
-                    mem = student_memory.get((s.ep, s.seat))
-                    mem_planes.append(encode_memory(mem, g.size))
+                rows_h, cols_w = g.size
+                if self.memory_mode == "wavefront":
+                    mem_list = []
+                    for idx in g.indices:
+                        s = step.seats[idx]
+                        key = (s.ep, s.seat)
+                        m_prev = model_memory_by_seat.get(key) if model_memory_by_seat is not None else None
+                        if m_prev is None or tuple(m_prev.shape[1:]) != (self.memory_planes, rows_h, cols_w):
+                            m_prev = torch.zeros((1, self.memory_planes, rows_h, cols_w), dtype=torch.int8)
+                        mem_list.append(m_prev)
+                    mem_tensor = torch.cat(mem_list, dim=0).to(self.device)
+                else:
+                    mem_planes = []
+                    for idx in g.indices:
+                        s = step.seats[idx]
+                        mem = student_memory.get((s.ep, s.seat))
+                        mem_planes.append(encode_memory(mem, g.size))
+                    mem_tensor = torch.from_numpy(np.concatenate(mem_planes, axis=0)).to(self.device)
 
                 board_tensor = torch.from_numpy(g.boards).to(self.device)
-                mem_tensor = torch.from_numpy(np.concatenate(mem_planes, axis=0)).to(self.device)
-
-                policy_logits, _ = self.model(board_tensor, mem_tensor)
+                policy_logits, mem_next = self.model(board_tensor, mem_tensor)
 
                 for p, seat_idx in enumerate(g.indices):
                     s = step.seats[seat_idx]
+                    if model_memory_by_seat is not None and self.memory_mode == "wavefront":
+                        model_memory_by_seat[(s.ep, s.seat)] = mem_next[p : p + 1].detach().cpu()
+
                     mine = s.obs["mine"]
                     if not mine:
                         actions[seat_idx] = ""
@@ -250,13 +336,22 @@ class TeacherOpponentDriver:
         self.teacher = teacher
         self.name = name
         self.memory_mode = memory_mode
+        self._accepts_explored = "explored" in inspect.signature(self.teacher.orders).parameters
 
-    def act(self, obs: dict[str, Any], memory: dict[str, Any] | None = None) -> tuple[str, list[int]]:
+    def act(
+        self,
+        obs: dict[str, Any],
+        memory: dict[str, Any] | None = None,
+        explored: np.ndarray | None = None,
+    ) -> tuple[str, list[int]]:
         mine = obs.get("mine", [])
         if not mine:
             return "", []
         water, seen = known(obs)
-        mv = self.teacher.orders(obs, water, seen, memory)
+        if self._accepts_explored:
+            mv = self.teacher.orders(obs, water, seen, memory, explored=explored)
+        else:
+            mv = self.teacher.orders(obs, water, seen, memory)
         order_str = orders_from_indices(mv, [len(mine)])[0]
         return order_str, [int(x) for x in mv]
 
@@ -456,6 +551,7 @@ class DatasetAggregator:
 
     def validate_headers(self, headers: list[dict[str, Any]], parts: list[Path]) -> None:
         """Verify header consistency across all dataset parts."""
+        base_eval = headers[0].get("evaluator") if headers else None
         for part, h in zip(parts, headers):
             digest = h.get("engine_digest")
             if digest != EXPECTED_DIGEST:
@@ -463,21 +559,26 @@ class DatasetAggregator:
                     f"{part}: engine_digest mismatch: expected {EXPECTED_DIGEST}, got {digest}"
                 )
             mode = h.get("memory_mode")
-            if mode != "where":
+            if mode not in ("where", "wavefront"):
                 raise ValueError(
-                    f"{part}: memory_mode is {mode!r}; expected 'where'"
+                    f"{part}: memory_mode is {mode!r}; expected 'where' or 'wavefront'"
                 )
             if not h.get("teacher_remembers"):
                 raise ValueError(
-                    f"{part}: teacher_remembers is not true; required for Where DAgger"
+                    f"{part}: teacher_remembers is not true; required for DAgger"
                 )
-            if h.get("memory") != ["food_seen", "hill_foe_seen"]:
+            mem_cols = h.get("memory") or []
+            if mode == "where" and mem_cols != ["food_seen", "hill_foe_seen"]:
                 raise ValueError(
-                    f"{part}: memory planes mismatch: expected ['food_seen', 'hill_foe_seen'], got {h.get('memory')}"
+                    f"{part}: memory planes mismatch: expected ['food_seen', 'hill_foe_seen'], got {mem_cols}"
                 )
-            if h.get("evaluator") != "datalogic 5.7":
+            if mode == "wavefront" and not all(k in mem_cols for k in ("food_seen", "hill_foe_seen")):
                 raise ValueError(
-                    f"{part}: evaluator mismatch: expected 'datalogic 5.7', got {h.get('evaluator')}"
+                    f"{part}: memory planes mismatch: missing 'food_seen'/'hill_foe_seen' in {mem_cols}"
+                )
+            if not h.get("evaluator") or h.get("evaluator") != base_eval:
+                raise ValueError(
+                    f"{part}: evaluator mismatch: expected {base_eval!r}, got {h.get('evaluator')!r}"
                 )
 
     def merge(
@@ -490,7 +591,7 @@ class DatasetAggregator:
         """Aggregates disjoint parts [D_0, Delta D_1, ..., Delta D_k] into D_k.
 
         Memory guarantee: O(1) buffer streaming.
-        Stride guarantee: episode IDs strictly offset by i * 100_000.
+        Stride guarantee: episode IDs strictly offset by i * 100_000 without double-offsetting.
         """
         part_paths = [Path(p) for p in parts]
         out_path = Path(out)
@@ -514,26 +615,29 @@ class DatasetAggregator:
             for i, (p, h) in enumerate(zip(part_paths, headers))
         ]
         merged_header.pop("env_seed", None)
+        merged_header.pop("episode_offset", None)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         rows_count = 0
 
         with gzip.open(out_path, "wt", compresslevel=1) as w:
             w.write(json.dumps(merged_header) + "\n")
-            for i, part in enumerate(part_paths):
+            for i, (part, h) in enumerate(zip(part_paths, headers)):
                 offset = i * self.stride
+                pre_offset = int(h.get("episode_offset", 0))
                 with gzip.open(part, "rt") as f:
                     f.readline()  # skip header
                     try:
                         for line in f:
                             if not line.endswith("\n"):
                                 break  # skip broken trailing line
-                            if offset == 0:
+                            if offset == 0 and pre_offset == 0:
                                 w.write(line)
                                 rows_count += 1
                             else:
                                 row = json.loads(line)
-                                row["k"][0] += offset
+                                raw_ep = int(row["k"][0]) - pre_offset
+                                row["k"][0] = raw_ep + offset
                                 w.write(json.dumps(row, separators=(",", ":")) + "\n")
                                 rows_count += 1
                     except EOFError:
@@ -546,7 +650,7 @@ class DatasetAggregator:
             "bytes": out_path.stat().st_size,
             "out": str(out_path),
             "engine_digest": EXPECTED_DIGEST,
-            "memory_mode": "where",
+            "memory_mode": merged_header.get("memory_mode", "where"),
             "teacher_remembers": True,
         }
         if stats_extra:
@@ -620,7 +724,8 @@ def rollout_iteration(
         max_turns=max_turns,
         seed=seed,
         maps=maps,
-    ) as env, gzip.open(out_path, "wt") as f:
+    ) as env, gzip.open(out_path, "wt", compresslevel=1) as f:
+        hill_lead_val = getattr(gate.teacher, "hill_lead", None)
         header = {
             "kind": "dagger-rollout",
             "engine_digest": env.engine_digest,
@@ -628,11 +733,11 @@ def rollout_iteration(
             "maps": [m["id"] for m in env.hello["maps"]],
             "max_turns": max_turns,
             "env_seed": seed,
-            "teacher": f"{teacher_type} (hill_lead={gate.teacher.hill_lead}), remembering",
+            "teacher": f"{teacher_type} (hill_lead={hill_lead_val}), remembering",
             "teacher_type": teacher_type,
             "teacher_remembers": True,
-            "hill_lead": gate.teacher.hill_lead,
-            "memory_mode": "where",
+            "hill_lead": hill_lead_val,
+            "memory_mode": student_driver.memory_mode,
             "memory": [m.name for m in MEMORY],
             "dagger_iteration": k_iter,
             "episode_offset": episode_offset,
@@ -640,11 +745,23 @@ def rollout_iteration(
         f.write(json.dumps(header) + "\n")
 
         student_memory: dict[tuple[int, int], dict[str, Any]] = {}
+        explored_by_seat: dict[tuple[int, int], np.ndarray] = {}
+        model_memory_by_seat: dict[tuple[int, int], torch.Tensor] = {}
+        opp_explored_by_seat: dict[tuple[int, int], np.ndarray] = {}
         step = env.reset()
 
         while written < seat_turns:
-            # 1. 批量计算学生网络在当前各席位的候选动作
-            student_orders, student_moves = student_driver.predict_step(step, student_memory)
+            if gate._accepts_explored:
+                for s in step.seats:
+                    key = (s.ep, s.seat)
+                    explored_by_seat[key] = update_explored_from_obs(explored_by_seat.get(key), s.obs)
+
+            # 1. 批量计算学生网络在当前各席位的候选动作，并更新学生模型的原生 int8 记忆状态
+            student_orders, student_moves = student_driver.predict_step(
+                step,
+                student_memory,
+                model_memory_by_seat=model_memory_by_seat if student_driver.memory_mode == "wavefront" else None,
+            )
             step_orders = list(student_orders)
 
             # 2. 对学生控制席位通过 Gate 标注并落盘；对混合对手控制席位使用对手驱动步进环境
@@ -664,7 +781,9 @@ def rollout_iteration(
                         is_student_seat = opp_driver is student_driver
 
                 if is_student_seat:
-                    teacher_moves, teacher_order = gate.label(s.obs, M_t)
+                    teacher_moves, teacher_order = gate.label(
+                        s.obs, M_t, explored=explored_by_seat.get(key)
+                    )
 
                     if s.obs["mine"]:
                         n_ants = len(s.obs["mine"])
@@ -672,10 +791,11 @@ def rollout_iteration(
                         if len(s_moves) == n_ants and len(teacher_moves) == n_ants:
                             tracker.record_step(s.obs, M_t, s_moves, teacher_moves)
 
-                        fp = hashlib.sha256(encode(s.obs).tobytes()).digest()[:8]
-                        iteration_unique_states.add(fp)
-                        if prior_state_hashes is not None and fp not in prior_state_hashes:
-                            novel_states.add(fp)
+                        if prior_state_hashes is not None:
+                            fp = hashlib.sha256(encode(s.obs).tobytes()).digest()[:8]
+                            iteration_unique_states.add(fp)
+                            if fp not in prior_state_hashes:
+                                novel_states.add(fp)
 
                         if written < seat_turns:
                             row = {
@@ -689,10 +809,16 @@ def rollout_iteration(
 
                     student_memory[key] = remember(M_t, s.obs, mode="where")
                 else:
-                    opp_order, _ = opp_driver.act(s.obs, M_t)
+                    if getattr(opp_driver, "_accepts_explored", False):
+                        opp_explored_by_seat[key] = update_explored_from_obs(opp_explored_by_seat.get(key), s.obs)
+                        opp_order, _ = opp_driver.act(s.obs, M_t, explored=opp_explored_by_seat[key])
+                    else:
+                        opp_order, _ = opp_driver.act(s.obs, M_t)
                     step_orders[seat_idx] = opp_order
                     opp_mem_mode = getattr(opp_driver, "memory_mode", "where")
-                    student_memory[key] = remember(M_t, s.obs, mode=opp_mem_mode)
+                    student_memory[key] = remember(
+                        M_t, s.obs, mode=("where" if opp_mem_mode == "wavefront" else opp_mem_mode)
+                    )
 
             # 3. 物理步进环境
             step = env.step(step_orders)
@@ -704,6 +830,9 @@ def rollout_iteration(
                 scores.append(max(e.scores))
                 for seat in range(e.seat_count):
                     student_memory.pop((e.ep, seat), None)
+                    explored_by_seat.pop((e.ep, seat), None)
+                    model_memory_by_seat.pop((e.ep, seat), None)
+                    opp_explored_by_seat.pop((e.ep, seat), None)
 
             if not step.seats:
                 break
@@ -760,16 +889,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--max-turns", type=int, default=300)
     ap.add_argument("--maps", default=None,
                     help="棋盘 ID、文件路径或包含棋盘的目录；默认为发布包中的基础棋盘")
-    ap.add_argument("--teacher", choices=["default", "compound", "tactical"], default="default",
-                    help="标注教师策略类型：'default', 'compound' 或 'tactical'（默认 'default'）")
+    ap.add_argument("--teacher", choices=["default", "compound", "tactical", "tactical_v2"], default="default",
+                    help="标注教师策略类型：'default', 'compound', 'tactical' 或 'tactical_v2'（默认 'default'）")
     ap.add_argument("--hill-lead", type=int, default=6,
                     help="教师模型起步领先步数（默认 6）")
     ap.add_argument("--class", dest="cls", default="nano",
                     help="学生网络规格等级（默认 'nano'）")
+    ap.add_argument("--arch", default=None,
+                    help="覆盖学生网络架构（如 res_trunk）")
     ap.add_argument("--channels", type=int, default=None,
                     help="覆盖学生网络通道数")
     ap.add_argument("--blocks", type=int, default=None,
                     help="覆盖学生网络残差/空洞块数")
+    ap.add_argument("--memory", default="where",
+                    help="学生模型记忆模式：where（默认）或 wavefront")
     ap.add_argument("--device", default=None,
                     help="推理设备（'cpu', 'cuda' 等）")
 
@@ -806,6 +939,8 @@ def main(argv: list[str] | None = None) -> None:
             cls=a.cls,
             channels=a.channels,
             blocks=a.blocks,
+            arch=a.arch,
+            memory=a.memory,
         )
         print(f"Executing rollout iteration {k} with seed {iter_seed} -> {delta_path}...")
 

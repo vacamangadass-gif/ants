@@ -5,15 +5,27 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import inspect
 import json
 import shlex
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 from .env import Env, orders_from_indices
-from .planes import MEMORY, remember
+from .planes import MEMORY, Board, remember
 from .teacher import CompoundTeacher, TacticalLocalTeacher, Teacher
+
+
+def update_explored_from_obs(explored: np.ndarray | None, obs: dict) -> np.ndarray:
+    """从当前观测的 `vis.rle` 因果累积单局已探索掩码。"""
+    rows, cols = int(obs["size"][0]), int(obs["size"][1])
+    vis = Board(rows, cols).rle(obs["vis"]["rle"]).astype(bool)
+    if explored is None:
+        return vis
+    return np.asarray(explored, dtype=bool) | vis
 
 
 def collect(
@@ -43,8 +55,15 @@ def collect(
     elif teacher == "tactical":
         teacher_agent = TacticalLocalTeacher(hill_lead=hill_lead)
         teacher_desc = f"local tactical focus-battle potential field (hill_lead={hill_lead})"
+    elif teacher == "tactical_v2":
+        from .tactical_v2_teacher import TacticalV2Teacher
+        teacher_agent = TacticalV2Teacher(hill_lead=hill_lead)
+        teacher_desc = f"local tactical v2 spatial coordination (hill_lead={hill_lead})"
     else:
-        raise ValueError(f"unknown teacher: {teacher!r}; expected 'default', 'compound' or 'tactical'")
+        raise ValueError(
+            f"unknown teacher: {teacher!r}; expected 'default', 'compound', 'tactical' or 'tactical_v2'"
+        )
+    accepts_explored = "explored" in inspect.signature(teacher_agent.orders).parameters
     out.parent.mkdir(parents=True, exist_ok=True)
 
     written = 0
@@ -55,7 +74,7 @@ def collect(
     started = time.time()
 
     with Env(waves=waves, matches_per_wave=matches_per_wave, max_turns=max_turns,
-             seed=seed, maps=maps) as env, gzip.open(out, "wt") as f:
+             seed=seed, maps=maps) as env, gzip.open(out, "wt", compresslevel=1) as f:
         # 文件头记录了数据集的完整出处。无法说明由哪个引擎生成的数据集是不可复现的，
         # 且引擎的变动属于游戏规则的变动。
         f.write(json.dumps({
@@ -80,6 +99,7 @@ def collect(
         # 记录每个存活座位迄今为止所见的内容，以 episode 和 seat 为键：`ep` 是唯一稳定的键，
         # 因为一个 wave 的 `(w, m)` 在重新填充时会被复用。教师模型仅在明确要求时才读取记忆。
         remembered: dict[tuple[int, int], dict] = {}
+        explored_by_seat: dict[tuple[int, int], np.ndarray] = {}
         step = env.reset()
         while written < seat_turns:
             actions = []
@@ -88,7 +108,17 @@ def collect(
                 key = (s.ep, s.seat)
                 state = remembered.get(key)
                 row = {"o": s.obs, "k": [s.ep, s.seat, s.turn]}
-                moves = teacher_agent.orders(s.obs, water, seen, state if remembers else None)
+                if accepts_explored:
+                    explored_by_seat[key] = update_explored_from_obs(explored_by_seat.get(key), s.obs)
+                    moves = teacher_agent.orders(
+                        s.obs,
+                        water,
+                        seen,
+                        state if remembers else None,
+                        explored=explored_by_seat[key],
+                    )
+                else:
+                    moves = teacher_agent.orders(s.obs, water, seen, state if remembers else None)
                 row["m"] = state or {}
                 order = orders_from_indices(moves, [len(s.obs["mine"])])[0]
                 actions.append(order)
@@ -108,6 +138,7 @@ def collect(
                 scores.append(max(e.scores))
                 for seat in range(e.seat_count):
                     remembered.pop((e.ep, seat), None)
+                    explored_by_seat.pop((e.ep, seat), None)
             if not step.seats:
                 break
 
@@ -144,8 +175,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="棋盘 ID、文件路径或包含棋盘的目录；默认为发布包中的基础棋盘")
     ap.add_argument("--remember", action="store_true",
                     help="教师模型读取每个座位的记忆，生成的训练标签将依赖于记忆状态")
-    ap.add_argument("--teacher", choices=["default", "compound", "tactical"], default="default",
-                    help="教师模型策略类型：'default' 为势能场单一教师，'compound' 为复合调度教师，'tactical' 为局部聚焦战势能场教师（默认 'default'）")
+    ap.add_argument("--teacher", choices=["default", "compound", "tactical", "tactical_v2"], default="default",
+                    help="教师模型策略类型：'default', 'compound', 'tactical' 或 'tactical_v2'（默认 'default'）")
     ap.add_argument("--hill-lead", type=int, default=6,
                     help="敌方蚁丘相对食物的起步领先步数（默认 6，激进进攻设为 12）")
     ap.add_argument("--memory-mode", choices=["where", "max"], default="where",
