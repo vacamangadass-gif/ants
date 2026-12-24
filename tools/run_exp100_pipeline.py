@@ -799,7 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="EXP-100 / EXP-101 端到端并行训练与准入校验管线")
     p.add_argument("--smoke", action="store_true", help="快速 CPU 端到端冒烟验证模式")
     p.add_argument("--run-ppo", action="store_true", help="完成后衔接执行 EXP-101 防遗忘 MAPPO 微调")
-    p.add_argument("--work-root", type=Path, default=None, help="工作产出根目录（含 data/runs/models）")
+    p.add_argument("--work-root", "--out-root", dest="work_root", type=Path, default=None, help="工作产出根目录（含 data/runs/models）")
     p.add_argument("--exclude-boards", type=Path, default=None)
     p.add_argument("--models-root", type=Path, default=None)
     p.add_argument("--d0-samples", type=int, default=None)

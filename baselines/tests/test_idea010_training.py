@@ -735,6 +735,19 @@ def test_exp100_pipeline_quotas_shard_merge_and_cli(tmp_path: Path) -> None:
     # s0 最大 ep=2，s1 自动紧接从 ep=3 开始编号，打包为 [0, 2, 3, 4] 严格互不重叠
     assert eps == [0, 2, 3, 4]
 
-    parsed = build_exp100_parser().parse_args(["--smoke", "--run-ppo"])
+    parsed = build_exp100_parser().parse_args(["--smoke", "--run-ppo", "--out-root", "runs/smoke_alias_check"])
     assert parsed.smoke is True
     assert parsed.run_ppo is True
+    assert parsed.work_root == Path("runs/smoke_alias_check")
+
+    from tb_baselines.train.mappo import _expand_map_specs
+
+    map_dir = tmp_path / "proc_maps"
+    map_dir.mkdir(parents=True, exist_ok=True)
+    (map_dir / "manifest.json").write_text(json.dumps({"count": 1, "maps": []}), encoding="utf-8")
+    (map_dir / "board_a.json").write_text(
+        json.dumps({"rows": 24, "cols": 24, "players": 2, "water": [0, 576], "hills": [[1, 1], [13, 13]]}),
+        encoding="utf-8",
+    )
+    expanded = _expand_map_specs(str(map_dir))
+    assert expanded == [str(map_dir / "board_a.json")]

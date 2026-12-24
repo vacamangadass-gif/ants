@@ -1393,6 +1393,32 @@ def _save_mappo_checkpoint(
     return ckpt_path
 
 
+def _is_board_json(path: Path) -> bool:
+    if path.name == "manifest.json":
+        return False
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        return False
+    return all(k in obj for k in ("rows", "cols", "players", "water", "hills"))
+
+
+def _expand_map_specs(maps_spec: str) -> list[str]:
+    expanded: list[str] = []
+    for raw in maps_spec.split(","):
+        s = raw.strip()
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_dir():
+            boards = [str(f) for f in sorted(p.glob("*.json")) if _is_board_json(f)]
+            if not boards:
+                raise FileNotFoundError(f"棋盘目录 {p} 中未发现合法棋盘 JSON 文件")
+            expanded.extend(boards)
+        else:
+            expanded.append(s)
+    return expanded
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Ants MAPPO 微调训练入口（支持独立 Critic 与防遗忘 KL 约束）")
     p.add_argument("--class", dest="cls", default="micro", choices=list(classes()))
@@ -1490,16 +1516,7 @@ def main(argv: list[str] | None = None) -> None:
     opp_specs = [s.strip() for s in args.opponents.split(",") if s.strip()]
     opp_drivers = build_opponent_drivers(opp_specs, dev=dev, anchor_model=anchor_model, models_dir=args.models_dir) if opp_specs else []
 
-    map_arg = None
-    if args.maps:
-        raw_maps = [Path(x.strip()) for x in args.maps.split(",") if x.strip()]
-        expanded: list[str] = []
-        for mp_item in raw_maps:
-            if mp_item.is_dir():
-                expanded.extend(str(f) for f in sorted(mp_item.glob("*.json")))
-            else:
-                expanded.append(str(mp_item))
-        map_arg = expanded
+    map_arg = _expand_map_specs(args.maps) if args.maps else None
 
     reward_cfg = RewardConfig(
         score=args.score_reward,
