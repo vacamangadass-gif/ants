@@ -415,6 +415,26 @@ def _prefetched_batches(
             yield fut.result()
 
 
+def _bounded_mp_batches(mp_pool, chunks: list[list[int]], max_in_flight: int = 12):
+    """通过有界滑窗提交 fork 进程池批次任务，防止生产者超前堆积撑爆宿主机内存。"""
+    if not chunks:
+        return
+    q: deque = deque()
+    it = iter(chunks)
+    cap = max(1, int(max_in_flight))
+    for _ in range(min(cap, len(chunks))):
+        b = next(it, None)
+        if b is not None:
+            q.append(mp_pool.apply_async(_prepare_fork_batch_np, (b,)))
+    while q:
+        fut = q.popleft()
+        item = fut.get()
+        nxt = next(it, None)
+        if nxt is not None:
+            q.append(mp_pool.apply_async(_prepare_fork_batch_np, (nxt,)))
+        yield tuple(torch.from_numpy(arr) if arr is not None else None for arr in item)
+
+
 class ModelEMA:
     """参数指数移动平均器（EMA），用于平滑验证与最终导出权重。"""
 
@@ -474,10 +494,7 @@ def run_epoch(
     if not train and val_cache is not None and len(val_cache) > 0:
         batch_iter = iter(val_cache)
     elif mp_pool is not None:
-        batch_iter = (
-            tuple(torch.from_numpy(arr) if arr is not None else None for arr in item)
-            for item in mp_pool.imap(_prepare_fork_batch_np, chunks, chunksize=2)
-        )
+        batch_iter = _bounded_mp_batches(mp_pool, chunks, max_in_flight=12)
     else:
         batch_iter = _prefetched_batches(
             rows,
@@ -690,7 +707,8 @@ def main(argv: list[str] | None = None) -> None:
         sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
         ema = ModelEMA(model, decay=a.ema_decay) if (a.ema_decay is not None and float(a.ema_decay) > 0.0) else None
         val_chunks = batches(rows, val_idx, a.batch, rng, shuffle=False)
-        val_cache: list = []
+        # 仅在小型验证集上常驻缓存，避免数十万行训练时占用数 GB 宿主机内存
+        val_cache: list | None = [] if len(val_idx) <= 2048 else None
 
         saved_mem = True if memory_arg == "where" else memory_arg
         suffix = f"-bc-{memory_arg}" if memory_arg else "-bc"

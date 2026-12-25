@@ -63,10 +63,10 @@ class Exp100Config:
     pretrain_epochs: int = 10
     dagger_epochs: int = 8
     final_epochs: int = 12
-    batch_size: int = 128
-    lr: float = 2e-3
-    dagger_lr: float = 1e-3
-    final_lr: float = 8e-4
+    batch_size: int = 64
+    lr: float = 1.5e-3
+    dagger_lr: float = 8e-4
+    final_lr: float = 6e-4
     augment_d4: bool = True
     board_balance: str = "sqrt"
     ema_decay: float = 0.999
@@ -180,6 +180,8 @@ def _subprocess_env(registry_path: Path, disable_cuda: bool = False) -> dict[str
     env["PYTHONPATH"] = os.pathsep.join(parts)
     if disable_cuda:
         env["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     return env
 
 

@@ -773,3 +773,44 @@ def test_export_recipe_accepts_mappo_list_history(tmp_path: Path) -> None:
     )
     repro = recipe(weights, ["--class", "micro", "--out", "models/exp101"])
     assert "tb_baselines.export" in repro
+
+
+def test_bc_bounded_mp_batches_caps_inflight() -> None:
+    class _TrackedResult:
+        def __init__(self, tracker: _TrackedPool, payload):
+            self._tracker = tracker
+            self._payload = payload
+
+        def get(self):
+            self._tracker.in_flight -= 1
+            return self._payload
+
+    class _TrackedPool:
+        def __init__(self):
+            self.in_flight = 0
+            self.max_seen = 0
+            self.submitted: list = []
+
+        def apply_async(self, fn, args):
+            assert fn is bc._prepare_fork_batch_np
+            chunk = args[0]
+            self.in_flight += 1
+            if self.in_flight > self.max_seen:
+                self.max_seen = self.in_flight
+            self.submitted.append(chunk[0])
+            payload = (np.array([chunk[0]], dtype=np.int64), None)
+            return _TrackedResult(self, payload)
+
+    pool = _TrackedPool()
+    chunks = [[i] for i in range(10)]
+    results = list(bc._bounded_mp_batches(pool, chunks, max_in_flight=3))
+
+    assert pool.max_seen == 3
+    assert pool.in_flight == 0
+    assert pool.submitted == list(range(10))
+    assert len(results) == 10
+    for idx, (t, m) in enumerate(results):
+        assert isinstance(t, torch.Tensor)
+        assert int(t.item()) == idx
+        assert m is None
+
