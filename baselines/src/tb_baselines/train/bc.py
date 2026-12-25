@@ -375,8 +375,8 @@ def _prefetched_batches(
     rows: Rows,
     chunks: list[list[int]],
     memory: bool | str,
-    workers: int = 4,
-    prefetch: int = 8,
+    workers: int = 6,
+    prefetch: int = 12,
     board_balance: str = "none",
     return_weights: bool = False,
 ):

@@ -71,7 +71,7 @@ class Exp100Config:
     board_balance: str = "sqrt"
     ema_decay: float = 0.999
     warmup_frac: float = 0.05
-    bc_workers: int = 6
+    bc_workers: int = 0
     rollout_workers: int = 6
     hill_lead: int = 8
     waves: int = 4
@@ -81,6 +81,7 @@ class Exp100Config:
     memory_flat_bytes: int = 102400
     memory_cell_bytes: int = 1
     run_ppo: bool = False
+    resume: bool = False
     ppo_iters: int = 30
     ppo_critic_warmup: int = 3
     ppo_rollout: int = 64
@@ -733,14 +734,18 @@ def run_pipeline(cfg: Exp100Config) -> dict[str, Any]:
     collect_stratified_d0(cfg, buckets, registry_path, d0_path)
 
     pretrain_run = runs_dir / "pretrain"
-    current_weights = run_bc_subprocess(
-        cfg,
-        data_path=d0_path,
-        out_dir=pretrain_run,
-        epochs=cfg.pretrain_epochs,
-        lr=cfg.lr,
-        registry_path=registry_path,
-    )
+    if cfg.resume and (pretrain_run / "history.json").exists() and (pretrain_run / "best.pt").exists():
+        print(f"断点复用已完成 pretrain 检查点: {pretrain_run / 'best.pt'}")
+        current_weights = pretrain_run / "best.pt"
+    else:
+        current_weights = run_bc_subprocess(
+            cfg,
+            data_path=d0_path,
+            out_dir=pretrain_run,
+            epochs=cfg.pretrain_epochs,
+            lr=cfg.lr,
+            registry_path=registry_path,
+        )
 
     deltas: list[Path] = []
     agg_path = d0_path
@@ -749,32 +754,45 @@ def run_pipeline(cfg: Exp100Config) -> dict[str, Any]:
 
     for k in range(cfg.start_iter, cfg.end_iter + 1):
         delta_path = data_dir / f"{cfg.exp_name}_iter{k}.jsonl.gz"
-        _, k_stats = rollout_parallel_dagger(
-            cfg,
-            buckets=buckets,
-            weights_path=current_weights,
-            k_iter=k,
-            registry_path=registry_path,
-            models_root=models_root,
-            out_path=delta_path,
-        )
+        delta_stats_path = delta_path.with_suffix("").with_suffix(".stats.json")
+        if cfg.resume and delta_path.exists() and delta_stats_path.exists():
+            print(f"断点复用已完成 DAgger 第 {k} 轮采集数据: {delta_path}")
+            k_stats = json.loads(delta_stats_path.read_text(encoding="utf-8"))
+        else:
+            _, k_stats = rollout_parallel_dagger(
+                cfg,
+                buckets=buckets,
+                weights_path=current_weights,
+                k_iter=k,
+                registry_path=registry_path,
+                models_root=models_root,
+                out_path=delta_path,
+            )
         deltas.append(delta_path)
         agg_path = data_dir / f"{cfg.exp_name}_agg_k{k}.jsonl.gz"
-        aggregator.merge([d0_path, *deltas], out=agg_path, iteration=k, stats_extra=k_stats)
+        agg_stats_path = agg_path.with_suffix("").with_suffix(".stats.json")
+        if cfg.resume and agg_path.exists() and agg_stats_path.exists():
+            print(f"断点复用已完成 DAgger 第 {k} 轮聚合数据集: {agg_path}")
+        else:
+            aggregator.merge([d0_path, *deltas], out=agg_path, iteration=k, stats_extra=k_stats)
 
         is_final = k == cfg.end_iter
         k_epochs = cfg.final_epochs if is_final else cfg.dagger_epochs
         k_lr = cfg.final_lr if is_final else cfg.dagger_lr
         k_out = runs_dir / f"k{k}"
-        current_weights = run_bc_subprocess(
-            cfg,
-            data_path=agg_path,
-            out_dir=k_out,
-            epochs=k_epochs,
-            lr=k_lr,
-            registry_path=registry_path,
-            init_weights=current_weights,
-        )
+        if cfg.resume and (k_out / "history.json").exists() and (k_out / "best.pt").exists():
+            print(f"断点复用已完成 DAgger 第 {k} 轮 BC 检查点: {k_out / 'best.pt'}")
+            current_weights = k_out / "best.pt"
+        else:
+            current_weights = run_bc_subprocess(
+                cfg,
+                data_path=agg_path,
+                out_dir=k_out,
+                epochs=k_epochs,
+                lr=k_lr,
+                registry_path=registry_path,
+                init_weights=current_weights,
+            )
         iter_summaries.append({"k": k, "rollout": k_stats, "weights": str(current_weights)})
 
     exp100_verdict = export_and_check_model(
@@ -806,6 +824,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="EXP-100 / EXP-101 端到端并行训练与准入校验管线")
     p.add_argument("--smoke", action="store_true", help="快速 CPU 端到端冒烟验证模式")
     p.add_argument("--run-ppo", action="store_true", help="完成后衔接执行 EXP-101 防遗忘 MAPPO 微调")
+    p.add_argument("--resume", action="store_true", help="断点续跑：复用已完成的 pretrain/DAgger/BC 阶段产物")
     p.add_argument("--work-root", "--out-root", dest="work_root", type=Path, default=None, help="工作产出根目录（含 data/runs/models）")
     p.add_argument("--exclude-boards", type=Path, default=None)
     p.add_argument("--models-root", type=Path, default=None)
@@ -844,6 +863,7 @@ def main(argv: list[str] | None = None) -> None:
             ppo_waves=1,
             ppo_matches_per_wave=2,
             run_ppo=bool(args.run_ppo),
+            resume=bool(args.resume),
             smoke=True,
             seed=args.seed,
             work_root=args.work_root or default_root,
@@ -855,10 +875,11 @@ def main(argv: list[str] | None = None) -> None:
             end_iter=args.end_iter or 4,
             d0_samples=args.d0_samples or 250_000,
             samples_per_iter=args.samples_per_iter or 100_000,
-            bc_workers=args.bc_workers if args.bc_workers is not None else 6,
+            bc_workers=args.bc_workers if args.bc_workers is not None else 0,
             rollout_workers=args.rollout_workers if args.rollout_workers is not None else 6,
             ppo_iters=args.ppo_iters or 30,
             run_ppo=bool(args.run_ppo),
+            resume=bool(args.resume),
             seed=args.seed,
             work_root=args.work_root or _REPO_ROOT,
             exclude_boards=args.exclude_boards,

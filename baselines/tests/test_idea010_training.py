@@ -738,7 +738,10 @@ def test_exp100_pipeline_quotas_shard_merge_and_cli(tmp_path: Path) -> None:
     parsed = build_exp100_parser().parse_args(["--smoke", "--run-ppo", "--out-root", "runs/smoke_alias_check"])
     assert parsed.smoke is True
     assert parsed.run_ppo is True
+    assert parsed.resume is False
     assert parsed.work_root == Path("runs/smoke_alias_check")
+    parsed_resume = build_exp100_parser().parse_args(["--resume"])
+    assert parsed_resume.resume is True
 
     from tb_baselines.train.mappo import _expand_map_specs
 
