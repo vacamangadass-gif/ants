@@ -507,6 +507,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="碰撞仲裁器的 STAY 改道偏置（默认 0.0）")
     ap.add_argument("--arbitrate-rounds", type=int, default=None,
                     help="碰撞仲裁器的迭代轮数覆盖")
+    ap.add_argument("--stay-logit-bias", type=float, default=0.0,
+                    help="STAY 动作（通道 4）输出偏置校准量，直接加至 head.bias[4]（零额外 ONNX 节点）")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--method", default="untrained")
     ap.add_argument("--repro", default=None,
@@ -532,6 +534,12 @@ def main(argv: list[str] | None = None) -> None:
         trunk.arbitrate_rounds = int(a.arbitrate_rounds)
     if a.weights:
         trunk.load_state_dict(state.get("trunk", state))
+    if a.stay_logit_bias != 0.0:
+        base_head = getattr(getattr(trunk, "trunk", trunk), "head", None)
+        if base_head is None or getattr(base_head, "bias", None) is None or base_head.bias.shape[0] <= 4:
+            raise ValueError("当前网络结构不支持 --stay-logit-bias 校准")
+        with torch.no_grad():
+            base_head.bias[4] += float(a.stay_logit_bias)
 
     b = budget(a.cls)
     print(f"{a.cls}: {nets.policy_params(trunk):,} 个参数，"
