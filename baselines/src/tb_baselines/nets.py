@@ -262,7 +262,12 @@ def apply_board_action_masks(logits: torch.Tensor, board: torch.Tensor) -> torch
     return masked + torch.cat([zeros, zeros, zeros, zeros, stay_pen], dim=1)
 
 
-def arbitrate_policy_logits(logits: torch.Tensor, board: torch.Tensor, rounds: int = 3) -> torch.Tensor:
+def arbitrate_policy_logits(
+    logits: torch.Tensor,
+    board: torch.Tensor,
+    rounds: int = 3,
+    stay_detour_bias: float = 0.0,
+) -> torch.Tensor:
     """纯 ONNX 白名单算子实现的多轮空间碰撞仲裁器（`STAY > N > E > S > W`，无魔法 epsilon）。
 
     仅活跃己方蚂蚁（`board[:, 0:1] != 0`）参与目标格竞争；`STAY` 拥有绝对驻留主权，
@@ -273,6 +278,13 @@ def arbitrate_policy_logits(logits: torch.Tensor, board: torch.Tensor, rounds: i
         return logits
     has_ant_f = (board[:, 0:1] != 0).float()
     cur = logits
+    if stay_detour_bias != 0.0:
+        # 仅当原始最高意图为移动且存在至少一个合法方向时下调 STAY 偏置，促使冲突蚂蚁优先改道
+        raw_argmax = cur.argmax(dim=1, keepdim=True)
+        max_dir = cur[:, :4].max(dim=1, keepdim=True).values > -5e3
+        detour_mask = ((raw_argmax != 4) & max_dir).to(cur.dtype)
+        stay_col = cur[:, 4:5] - float(stay_detour_bias) * detour_mask
+        cur = torch.cat([cur[:, :4], stay_col], dim=1)
     zeros_1 = torch.zeros_like(has_ant_f)
     for _ in range(rounds):
         l0, l1, l2, l3, l4 = cur[:, 0:1], cur[:, 1:2], cur[:, 2:3], cur[:, 3:4], cur[:, 4:5]
@@ -387,12 +399,19 @@ class GeodesicWavefrontMemory(nn.Module):
     memory_kind = "wavefront"
     memory_planes = WAVEFRONT_N_MEMORY
 
-    def __init__(self, trunk: nn.Module, k_steps: int = 8, arbitrate_rounds: int = 3):
+    def __init__(
+        self,
+        trunk: nn.Module,
+        k_steps: int = 8,
+        arbitrate_rounds: int = 3,
+        stay_detour_bias: float = 0.0,
+    ):
         super().__init__()
         self.trunk = trunk
         self.channels = trunk.channels
         self.k_steps = int(k_steps)
         self.arbitrate_rounds = int(arbitrate_rounds)
+        self.stay_detour_bias = float(stay_detour_bias)
         self.register_buffer("deltas", torch.tensor([1.0, 4.0, 2.0], dtype=torch.float32).view(1, 3, 1, 1))
 
     def step_memory_i8(self, board: torch.Tensor, memory_in: torch.Tensor) -> torch.Tensor:
@@ -438,18 +457,24 @@ class GeodesicWavefrontMemory(nn.Module):
     def forward(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits, mem_next = self.forward_raw(board, memory_in)
         if not self.training:
-            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+            logits = arbitrate_policy_logits(
+                logits,
+                board,
+                rounds=self.arbitrate_rounds,
+                stay_detour_bias=self.stay_detour_bias,
+            )
         return logits, mem_next
 
 
 class ArbitratedPolicyWrapper(nn.Module):
     """为任意已训练策略模型（如 `WithMemory` 2 通道 `where` 模型）挂载 `(water|food)` 屏蔽与碰撞仲裁器。"""
 
-    def __init__(self, inner_model: nn.Module, arbitrate_rounds: int = 3):
+    def __init__(self, inner_model: nn.Module, arbitrate_rounds: int = 3, stay_detour_bias: float = 0.0):
         super().__init__()
         self.inner = inner_model
         self.trunk = getattr(inner_model, "trunk", inner_model)
         self.arbitrate_rounds = int(arbitrate_rounds)
+        self.stay_detour_bias = float(stay_detour_bias)
         self.memory_ports = getattr(inner_model, "memory_ports", False)
         self.memory_kind = getattr(inner_model, "memory_kind", None)
         self.memory_planes = getattr(inner_model, "memory_planes", N_MEMORY)
@@ -458,11 +483,21 @@ class ArbitratedPolicyWrapper(nn.Module):
         if self.memory_ports:
             logits, mem_out = self.inner(board, *rest)
             logits = apply_board_action_masks(logits, board)
-            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+            logits = arbitrate_policy_logits(
+                logits,
+                board,
+                rounds=self.arbitrate_rounds,
+                stay_detour_bias=self.stay_detour_bias,
+            )
             return logits, mem_out
         logits = self.inner(board)
         logits = apply_board_action_masks(logits, board)
-        logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
+        logits = arbitrate_policy_logits(
+            logits,
+            board,
+            rounds=self.arbitrate_rounds,
+            stay_detour_bias=self.stay_detour_bias,
+        )
         return logits
 
 
@@ -512,97 +547,6 @@ class LearnedMemory(nn.Module):
     def forward(self, board: torch.Tensor, memory_in: torch.Tensor):
         f = self.trunk.features(torch.cat([board.float(), self.read(memory_in)], dim=1))
         return self.trunk.head(f), self.write(f, board, memory_in)
-
-
-class GeodesicWavefrontMemory(nn.Module):
-    """零参数、零训练/推理偏差的 ONNX 原生 6 通道测地波前与探索记忆模块。
-
-    每回合在主干前先更新离散持久化锚点（`food_seen`, `hill_foe_seen`）与探索新鲜度（`recency`），
-    再在 `explored & ~water` 上执行 `k_steps` 次 4 邻域 Bellman-Ford 波前扩散（`phi_hill_foe`, `phi_food`, `phi_frontier`），
-    主干读取刚更新的 `int8` 状态，推演期额外运行 `(water|food)` 屏蔽与多轮空间碰撞仲裁。
-    """
-
-    memory_ports = True
-    memory_kind = "wavefront"
-    memory_planes = WAVEFRONT_N_MEMORY
-
-    def __init__(self, trunk: nn.Module, k_steps: int = 8, arbitrate_rounds: int = 3):
-        super().__init__()
-        self.trunk = trunk
-        self.channels = trunk.channels
-        self.k_steps = int(k_steps)
-        self.arbitrate_rounds = int(arbitrate_rounds)
-        self.register_buffer("deltas", torch.tensor([1.0, 4.0, 2.0], dtype=torch.float32).view(1, 3, 1, 1))
-
-    def step_memory_i8(self, board: torch.Tensor, memory_in: torch.Tensor) -> torch.Tensor:
-        """从 `(board, memory_in)` 确定性推进下一回合 `int8 [B, 6, H, W]` 记忆状态。"""
-        bf = board.float()
-        mf = memory_in.float()
-        vis = (board[:, 6:7] != 0)
-        not_water = (board[:, 3:4] == 0)
-
-        food_seen = torch.where(vis, bf[:, 2:3], mf[:, 0:1])
-        hill_foe_seen = torch.where(vis, bf[:, 5:6], mf[:, 1:2])
-
-        rec_prev = mf[:, 2:3]
-        rec_dec = torch.clamp(rec_prev - 1.0, min=1.0)
-        recency = torch.where(
-            vis,
-            torch.full_like(rec_prev, 127.0),
-            torch.where(rec_prev > 0.5, rec_dec, torch.zeros_like(rec_prev)),
-        )
-        explored = recency > 0.5
-        passable = explored & not_water
-
-        src_3 = torch.cat([hill_foe_seen > 0.5, food_seen > 0.5, ~explored], dim=1)
-        pass_3 = passable.expand(-1, 3, -1, -1)
-        deltas = self.deltas.to(dtype=bf.dtype, device=bf.device)
-        phi_3 = mf[:, 3:6]
-        zeros_3 = torch.zeros_like(phi_3)
-        full_3 = torch.full_like(phi_3, 127.0)
-        for _ in range(self.k_steps):
-            m_n, m_e, m_s, m_w = _shift_4nbr_outgoing(phi_3)
-            nbr_max = torch.maximum(torch.maximum(m_n, m_s), torch.maximum(m_e, m_w))
-            phi_3 = torch.where(src_3, full_3, torch.where(pass_3, torch.clamp(nbr_max - deltas, min=0.0), zeros_3))
-        return torch.cat([food_seen, hill_foe_seen, recency, phi_3], dim=1).to(torch.int8)
-
-    def forward_raw(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """更新记忆并运行主干与 `(water|food)` 动作屏蔽，不运行碰撞仲裁（供训练/PPO 对数概率计算）。"""
-        mem_next = self.step_memory_i8(board, memory_in)
-        mem_in_trunk = torch.cat([mem_next[:, 0:2].float(), mem_next[:, 2:6].float() / 127.0], dim=1)
-        f = self.trunk.features(torch.cat([board.float(), mem_in_trunk], dim=1))
-        logits = apply_board_action_masks(self.trunk.head(f), board)
-        return logits, mem_next
-
-    def forward(self, board: torch.Tensor, memory_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        logits, mem_next = self.forward_raw(board, memory_in)
-        if not self.training:
-            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
-        return logits, mem_next
-
-
-class ArbitratedPolicyWrapper(nn.Module):
-    """为任意已训练策略模型（如 `WithMemory` 2 通道 `where` 模型）挂载 `(water|food)` 屏蔽与碰撞仲裁器。"""
-
-    def __init__(self, inner_model: nn.Module, arbitrate_rounds: int = 3):
-        super().__init__()
-        self.inner = inner_model
-        self.trunk = getattr(inner_model, "trunk", inner_model)
-        self.arbitrate_rounds = int(arbitrate_rounds)
-        self.memory_ports = getattr(inner_model, "memory_ports", False)
-        self.memory_kind = getattr(inner_model, "memory_kind", None)
-        self.memory_planes = getattr(inner_model, "memory_planes", N_MEMORY)
-
-    def forward(self, board: torch.Tensor, *rest: torch.Tensor):
-        if self.memory_ports:
-            logits, mem_out = self.inner(board, *rest)
-            logits = apply_board_action_masks(logits, board)
-            logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
-            return logits, mem_out
-        logits = self.inner(board)
-        logits = apply_board_action_masks(logits, board)
-        logits = arbitrate_policy_logits(logits, board, rounds=self.arbitrate_rounds)
-        return logits
 
 
 class PerAnt(nn.Module):

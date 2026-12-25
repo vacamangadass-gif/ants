@@ -427,12 +427,13 @@ def recipe(weights: Path | None, argv: list[str]) -> str:
     history = weights.parent / "history.json" if weights else None
     if history and history.exists():
         h = json.loads(history.read_text())
-        if h.get("data"):
-            stats = Path(h["data"]).with_suffix("").with_suffix(".stats.json")
-            if stats.exists() and json.loads(stats.read_text()).get("command"):
-                steps.append(json.loads(stats.read_text())["command"])
-        if h.get("command"):
-            steps.append(h["command"])
+        if isinstance(h, dict):
+            if h.get("data"):
+                stats = Path(h["data"]).with_suffix("").with_suffix(".stats.json")
+                if stats.exists() and json.loads(stats.read_text()).get("command"):
+                    steps.append(json.loads(stats.read_text())["command"])
+            if h.get("command"):
+                steps.append(h["command"])
     steps.append(command("tb_baselines.export", argv))
     return "\n".join(steps)
 

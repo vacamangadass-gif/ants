@@ -191,6 +191,7 @@ class TestWavefrontMemoryAndPlatformGate:
         assert len(adapters.dumps(memory=True)) == 1194
 
     def test_wavefront_export_budget_latency_and_env_parity(self):
+        torch.manual_seed(0)
         spec = {"arch": "res_trunk", "channels": 40, "blocks": 3, "dilate": True}
         model = nets.build(spec, memory="wavefront").eval()
         out_dir = SCRATCH_DIR / "wf_micro_export"
@@ -256,51 +257,57 @@ class TestWavefrontMemoryAndPlatformGate:
         turns_checked = 0
 
         os.environ["TINYBRAINS_REGISTRY"] = env["TINYBRAINS_REGISTRY"]
-        with Env(waves=1, matches_per_wave=1, max_turns=40, seed=90001, maps=str(map_rooms)) as game_env:
-            step = game_env.reset()
-            while step.seats:
-                orders = []
-                for s in step.seats:
-                    if s.seat == 0:
-                        obs = s.obs
-                        rows, cols = obs["size"]
-                        b_np = planes.encode(obs)
-                        if pt_mem is None:
-                            pt_mem = torch.zeros(1, 6, rows, cols, dtype=torch.int8)
-                            ort_mem = np.zeros((1, 6, rows, cols), dtype=np.int8)
-                        with torch.no_grad():
-                            pt_pol, pt_mem = model(torch.from_numpy(b_np), pt_mem)
-                        ort_pol, ort_mem = sess.run(None, {"board": b_np, "memory_in": ort_mem})
-                        max_mem_diff = max(max_mem_diff, int(np.max(np.abs(pt_mem.numpy().astype(np.int32) - ort_mem.astype(np.int32)))))
-                        max_pol_diff = max(max_pol_diff, float(np.max(np.abs(pt_pol.numpy() - ort_pol))))
+        ep = 0
+        while turns_checked < 40:
+            assert ep < 10, f"连续 10 局仍未凑满 40 回合（当前 {turns_checked}）"
+            pt_mem = None
+            ort_mem = None
+            with Env(waves=1, matches_per_wave=1, max_turns=40, seed=90001 + ep, maps=str(map_rooms)) as game_env:
+                step = game_env.reset()
+                while step.seats and turns_checked < 40:
+                    orders = []
+                    for s in step.seats:
+                        if s.seat == 0:
+                            obs = s.obs
+                            rows, cols = obs["size"]
+                            b_np = planes.encode(obs)
+                            if pt_mem is None:
+                                pt_mem = torch.zeros(1, 6, rows, cols, dtype=torch.int8)
+                                ort_mem = np.zeros((1, 6, rows, cols), dtype=np.int8)
+                            with torch.no_grad():
+                                pt_pol, pt_mem = model(torch.from_numpy(b_np), pt_mem)
+                            ort_pol, ort_mem = sess.run(None, {"board": b_np, "memory_in": ort_mem})
+                            max_mem_diff = max(max_mem_diff, int(np.max(np.abs(pt_mem.numpy().astype(np.int32) - ort_mem.astype(np.int32)))))
+                            max_pol_diff = max(max_pol_diff, float(np.max(np.abs(pt_pol.numpy() - ort_pol))))
 
-                        mine = obs.get("mine", [])
-                        acts = _moves_from_logits(ort_pol, mine)
-                        dests = _dest_cells(mine, acts, b_np[0, 3], b_np[0, 2])
-                        if len(dests) != len(set(dests)):
-                            self_collisions += 1
+                            mine = obs.get("mine", [])
+                            acts = _moves_from_logits(ort_pol, mine)
+                            dests = _dest_cells(mine, acts, b_np[0, 3], b_np[0, 2])
+                            if len(dests) != len(set(dests)):
+                                self_collisions += 1
 
-                        # 验证有可行邻格的己方蚁穴上不会选择原地 STAY
-                        for (mr, mc), a in zip(mine, acts):
-                            if b_np[0, 4, mr, mc] != 0:
-                                wf = (b_np[0, 3] != 0) | (b_np[0, 2] != 0)
-                                has_free = any(
-                                    not wf[(mr + dr) % rows, (mc + dc) % cols]
-                                    for dr, dc in ((-1, 0), (0, 1), (1, 0), (0, -1))
-                                )
-                                if has_free:
-                                    assert a != 4, f"回合 {turns_checked} 己方蚁穴 ({mr},{mc}) 仍有空邻格却选择 STAY"
+                            # 验证有可行邻格的己方蚁穴上不会选择原地 STAY
+                            for (mr, mc), a in zip(mine, acts):
+                                if b_np[0, 4, mr, mc] != 0:
+                                    wf = (b_np[0, 3] != 0) | (b_np[0, 2] != 0)
+                                    has_free = any(
+                                        not wf[(mr + dr) % rows, (mc + dc) % cols]
+                                        for dr, dc in ((-1, 0), (0, 1), (1, 0), (0, -1))
+                                    )
+                                    if has_free:
+                                        assert a != 4, f"回合 {turns_checked} 己方蚁穴 ({mr},{mc}) 仍有空邻格却选择 STAY"
 
-                        turns_checked += 1
-                        table = np.array(planes.MOVES)
-                        orders.append("".join(table[acts].tolist()))
-                    else:
-                        orders.append("-" * len(s.obs.get("mine", [])))
-                step = game_env.step(orders)
-                if step.ended:
-                    break
+                            turns_checked += 1
+                            table = np.array(planes.MOVES)
+                            orders.append("".join(table[acts].tolist()))
+                        else:
+                            orders.append("-" * len(s.obs.get("mine", [])))
+                    step = game_env.step(orders)
+                    if step.ended:
+                        break
+            ep += 1
 
-        assert turns_checked >= 35
+        assert turns_checked == 40
         assert max_mem_diff == 0, f"PyTorch 与 fp16 ONNX i8 记忆存在偏差: {max_mem_diff}"
         assert max_pol_diff < 1e-3, f"PyTorch 与 fp16 ONNX policy 最大偏差过大: {max_pol_diff}"
         assert self_collisions == 0, f"40 回合推演存在 {self_collisions} 次友方碰撞"
@@ -397,3 +404,89 @@ class TestWavefrontMemoryAndPlatformGate:
                 if step.ended:
                     break
         assert collisions == 0, f"exp100_arb_probe 存在 {collisions} 次友方碰撞"
+
+    def test_stay_detour_bias_sidesteps_without_breaking_stay_sovereignty(self):
+        board = torch.zeros(1, 7, 10, 10, dtype=torch.int8)
+        logits = torch.full((1, 5, 10, 10), -1e4, dtype=torch.float32)
+
+        # 场景 1：Ant A(3,4) 赢取 N->(2,4)；Ant B(2,5) 原欲 W->(2,4) 失败，开启 detour_bias=6.0 应改道 S->(3,5) 而非 STAY
+        board[0, 0, 3, 4] = 1
+        logits[0, 0, 3, 4] = 10.0  # N
+        logits[0, 4, 3, 4] = 2.0   # STAY
+
+        board[0, 0, 2, 5] = 1
+        logits[0, 3, 2, 5] = 8.0   # W (最高意图，与 A 冲突且败北)
+        logits[0, 2, 2, 5] = 2.0   # S (次优空邻格)
+        logits[0, 4, 2, 5] = 5.0   # STAY (无 bias 时优于 S)
+
+        # 场景 2：Ant C(7,4) 仅 N->(6,4) 合法且败给 Ant D(6,5)，开启 detour_bias=6.0 仍须回退至 STAY 而非 -1e4 方向
+        board[0, 0, 6, 5] = 1
+        logits[0, 3, 6, 5] = 12.0  # W -> (6,4)
+        logits[0, 4, 6, 5] = 1.0
+
+        board[0, 0, 7, 4] = 1
+        logits[0, 0, 7, 4] = 6.0   # N -> (6,4) (败给 D)
+        logits[0, 4, 7, 4] = 3.0   # STAY (减 6.0 得 -3.0，仍远高于 -1e4)
+
+        # 场景 3：Ant S(5,8) 原最高意图为 STAY=8.0，不应被 detour_bias 削弱，且保持对 Ant M(6,8)->N 的驻留主权
+        board[0, 0, 5, 8] = 1
+        logits[0, 4, 5, 8] = 8.0   # STAY (raw_argmax == 4)
+        logits[0, 0, 5, 8] = 6.0   # N
+        logits[0, 1, 5, 8] = 2.0   # E
+
+        board[0, 0, 6, 8] = 1
+        logits[0, 0, 6, 8] = 20.0  # N -> (5,8) (被 S 的 STAY 主权阻挡)
+        logits[0, 4, 6, 8] = 3.0
+
+        arb_b0 = nets.arbitrate_policy_logits(logits, board, rounds=5, stay_detour_bias=0.0)
+        arb_b6 = nets.arbitrate_policy_logits(logits, board, rounds=5, stay_detour_bias=6.0)
+
+        assert int(arb_b0[0, :, 2, 5].argmax().item()) == 4  # 无 bias 时回退 STAY
+        assert int(arb_b6[0, :, 2, 5].argmax().item()) == 2  # b=6.0 时改道 S
+        assert int(arb_b6[0, :, 7, 4].argmax().item()) == 4  # 全方向受阻时仍安全回退 STAY
+        assert int(arb_b6[0, :, 5, 8].argmax().item()) == 4  # 原意图为 STAY 时保持 STAY 主权
+        assert int(arb_b6[0, :, 6, 8].argmax().item()) == 4  # STAY 主权阻挡竞争者 M
+
+        # 验证 ArbitratedPolicyWrapper(rounds=5, stay_detour_bias=6.0) 导出 fp16 ONNX 通过 tinybrains check 且与 PyTorch 推演一致
+        torch.manual_seed(7)
+        inner = nets.build({"arch": "trunk", "channels": 8, "blocks": 1}, memory="where").eval()
+        wrapper = nets.ArbitratedPolicyWrapper(inner, arbitrate_rounds=5, stay_detour_bias=6.0).eval()
+        mp = SCRATCH_DIR / "detour_bias_probe" / "model.onnx"
+        if mp.parent.exists():
+            shutil.rmtree(mp.parent)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        export.to_onnx(wrapper, mp)
+        export.halve(mp)
+        export.shorten(mp)
+        manp = mp.parent / "manifest.json"
+        manp.write_text(adapters.dumps("tb.detour_probe", memory="where"))
+        env = _tinybrains_env()
+        r = subprocess.run(
+            [_cli(), "check", str(mp), str(manp),
+             "--memory-flat-bytes", "102400", "--memory-cell-bytes", "1", "--json"],
+            cwd=REPO_ROOT, capture_output=True, text=True, env=env,
+        )
+        assert r.returncode == 0, r.stderr
+        assert json.loads(r.stdout)["ok"] is True
+
+        sess = ort.InferenceSession(str(mp), providers=["CPUExecutionProvider"])
+        b_check = torch.zeros(1, 7, 16, 16, dtype=torch.int8)
+        b_check[0, 6, :, :] = 1
+        b_check[0, 0, 2:10, 2:10] = 1
+        b_check[0, 3, 1, :] = 1
+        m_np = np.zeros((1, 2, 16, 16), dtype=np.int8)
+        with torch.no_grad():
+            pt_pol, pt_mem = wrapper(b_check, torch.from_numpy(m_np))
+        ort_pol, ort_mem = sess.run(None, {"board": b_check.numpy(), "memory_in": m_np})
+        assert np.array_equal(pt_mem.numpy(), ort_mem)
+        assert np.array_equal(pt_pol.numpy().argmax(axis=1), ort_pol.argmax(axis=1))
+
+    def test_export_recipe_handles_list_history_json(self):
+        # mappo.py 将 history.json 写为迭代记录列表；export.recipe() 必须安全跳过而非 AttributeError
+        hist_dir = SCRATCH_DIR / "recipe_list_history"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        weights = hist_dir / "model.pt"
+        weights.write_bytes(b"")
+        (hist_dir / "history.json").write_text(json.dumps([{"iter": 1, "loss": 0.5}, {"iter": 2, "loss": 0.3}]))
+        out = export.recipe(weights, ["--weights", str(weights)])
+        assert f"tb_baselines.export --weights {weights}" in out
