@@ -432,6 +432,10 @@ def rollout_parallel_dagger(
     quotas = compute_bucket_quotas(cfg.samples_per_iter)
     shard_dir = out_path.parent / f"{cfg.exp_name}_iter{k_iter}_shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
+    # 若存在 exp100_arb，加入 DAgger 对手池以覆盖仲裁走位分布
+    effective_opponents = list(opponent_names)
+    if (models_root / "exp100_arb").exists() and "exp100_arb" not in effective_opponents:
+        effective_opponents.append("exp100_arb")
     tasks = []
     for b_idx, (b_name, b_quota) in enumerate(quotas):
         tasks.append(
@@ -452,7 +456,7 @@ def rollout_parallel_dagger(
                 "max_turns": cfg.max_turns,
                 "seed": cfg.seed + k_iter * 1009 + b_idx * 131,
                 "hill_lead": cfg.hill_lead,
-                "opponent_names": list(opponent_names),
+                "opponent_names": effective_opponents,
                 "models_root": str(models_root),
                 "shard_path": str(shard_dir / f"delta_{k_iter}_{b_idx}_{b_name}.jsonl.gz"),
                 "registry_path": str(registry_path),
@@ -672,7 +676,8 @@ def run_ppo_stage(
         "--maps",
         str(proc_dir.resolve()),
         "--opponents",
-        "anchor,exp085_fix,exp033,tactical_v2",
+        # 若存在 exp100_arb，加入 MAPPO 联赛对手池
+        "anchor,exp100_arb,exp085_fix,exp033,tactical_v2" if (models_root / "exp100_arb").exists() else "anchor,exp085_fix,exp033,tactical_v2",
         "--models-dir",
         str(models_root.resolve()),
         "--iters",
