@@ -751,3 +751,25 @@ def test_exp100_pipeline_quotas_shard_merge_and_cli(tmp_path: Path) -> None:
     )
     expanded = _expand_map_specs(str(map_dir))
     assert expanded == [str(map_dir / "board_a.json")]
+
+
+def test_export_recipe_accepts_mappo_list_history(tmp_path: Path) -> None:
+    from tb_baselines.export import recipe
+
+    run_dir = tmp_path / "ppo_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    weights = run_dir / "best.pt"
+    weights.write_bytes(b"")
+    # 模拟 mappo.py 写出的列表形态 history.json（由迭代统计字典构成的 JSON 列表）
+    (run_dir / "history.json").write_text(
+        json.dumps(
+            [
+                {"iter": 1, "warmup": True, "policy": 0.0, "value": 0.12},
+                {"iter": 2, "warmup": False, "policy": -0.02, "value": 0.08, "anchor_kl": 0.001},
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    repro = recipe(weights, ["--class", "micro", "--out", "models/exp101"])
+    assert "tb_baselines.export" in repro
