@@ -503,6 +503,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="可选传递给 tinybrains check 的固定记忆字节上限")
     ap.add_argument("--memory-cell-bytes", type=int, default=None,
                     help="可选传递给 tinybrains check 的每格记忆字节上限")
+    ap.add_argument("--stay-detour-bias", type=float, default=0.0,
+                    help="碰撞仲裁器的 STAY 改道偏置（默认 0.0）")
+    ap.add_argument("--arbitrate-rounds", type=int, default=None,
+                    help="碰撞仲裁器的迭代轮数覆盖")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--method", default="untrained")
     ap.add_argument("--repro", default=None,
@@ -522,6 +526,10 @@ def main(argv: list[str] | None = None) -> None:
     memory = a.memory or state.get("memory", False)
     ants = a.ants or state.get("ants", False)
     trunk = nets.build(spec, memory=memory, ants=ants)
+    if a.stay_detour_bias and hasattr(trunk, "stay_detour_bias"):
+        trunk.stay_detour_bias = float(a.stay_detour_bias)
+    if a.arbitrate_rounds is not None and hasattr(trunk, "arbitrate_rounds"):
+        trunk.arbitrate_rounds = int(a.arbitrate_rounds)
     if a.weights:
         trunk.load_state_dict(state.get("trunk", state))
 
