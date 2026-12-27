@@ -1808,6 +1808,113 @@ class PopulationMAPPORunner:
             ant_probs = sub_probs
         return picks, ant_logp, ant_probs, host_values, next_mem_np
 
+    @torch.no_grad()
+    def _compute_open_bootstraps(self) -> None:
+        for group in self.step.groups:
+            keys: list[tuple[int, int]] = []
+            priv_list = []
+            board_list = []
+            mem_list = []
+            rows_h, cols_w = group.size
+            for k, idx in enumerate(group.indices):
+                seat = self.step.seats[idx]
+                key = (seat.ep, seat.seat)
+                if key not in self.open or not self.open[key].obs:
+                    continue
+                keys.append(key)
+                scores = self.step.scores.get(seat.ep)
+                priv_list.append(self._extract_priv(seat.obs, scores, seat.seat, seat.turn))
+                b7 = group.boards[k : k + 1]
+                if key in self.memories and self.memories[key].shape[2:] == (rows_h, cols_w):
+                    mem = self.memories[key]
+                else:
+                    mem = np.zeros((1, self.memory_planes, rows_h, cols_w), dtype=np.int8)
+                board_list.append(b7)
+                mem_list.append(mem)
+            if not keys:
+                continue
+            t_boards = torch.from_numpy(np.concatenate(board_list, axis=0)).to(self.dev)
+            t_priv = torch.from_numpy(np.stack(priv_list, axis=0)).to(self.dev)
+            t_mem = torch.from_numpy(np.concatenate(mem_list, axis=0)).to(self.dev)
+            with _autocast(self.dev, self.amp):
+                v_next = self.model.forward_critic(t_boards, t_mem, t_priv)
+            v_np = v_next.float().cpu().numpy()
+            for j, key in enumerate(keys):
+                self.open[key].bootstrap_value = float(v_np[j])
+
+    def _close_eliminated(self, key: tuple[int, int], outcome: float) -> None:
+        self.memories.pop(key, None)
+        traj = self.open.pop(key, None)
+        if traj is None or not traj.obs:
+            return
+        while len(traj.rewards) < len(traj.obs):
+            traj.rewards.append(0.0)
+        traj.rewards[-1] += self.reward.win * float(outcome)
+        traj.finished = True
+        traj.bootstrap_value = 0.0
+        self.done.append(traj)
+        self.returns.append(float(sum(traj.rewards)))
+
+    def _reward_and_close(self, prev) -> None:
+        next_seats = {(s.ep, s.seat): s for s in self.step.seats}
+        ended_list = list(self.step.ended)
+        ended_scores = {e.ep: e.scores for e in ended_list}
+        ended_eps = set(ended_scores)
+
+        for seat in prev.seats:
+            key = (seat.ep, seat.seat)
+            if key not in next_seats and seat.ep not in ended_eps:
+                self.opp_memories.pop(key, None)
+            traj = self.open.get(key)
+            if traj is None or len(traj.rewards) >= len(traj.obs):
+                continue
+            scores = ended_scores.get(seat.ep) if seat.ep in ended_eps else self.step.scores.get(seat.ep)
+            if scores is None:
+                traj.rewards.append(0.0)
+            else:
+                mine = int(scores[seat.seat])
+                rival = self._compute_rival(scores, seat.seat)
+                ants = 0 if seat.ep in ended_eps else (len(next_seats[key].obs["mine"]) if key in next_seats else 0)
+                if not traj.primed:
+                    traj.last_score = mine
+                    traj.last_rival = rival
+                    traj.last_ants = len(seat.obs["mine"])
+                    traj.primed = True
+                r_step = (
+                    self.reward.score * float(mine - traj.last_score)
+                    - self.reward.rival * float(rival - traj.last_rival)
+                    + self.reward.ants * float(ants - traj.last_ants)
+                )
+                traj.last_score = mine
+                traj.last_rival = rival
+                traj.last_ants = ants
+                traj.rewards.append(float(r_step))
+            if key not in next_seats and seat.ep not in ended_eps:
+                self._close_eliminated(key, outcome=-1.0)
+
+        for e in ended_list:
+            learner_seat, opp_id = self.ep_assignments.pop(e.ep, (0, self.scheduler.opponent_ids[0]))
+            my_rank = e.ranks[learner_seat]
+            better = sum(1.0 for x in e.ranks if x > my_rank)
+            tied = max(0.0, sum(1.0 for x in e.ranks if x == my_rank) - 1.0)
+            score_rate = (better + 0.5 * tied) / max(1.0, float(e.seat_count - 1))
+            self.recent_outcomes.setdefault(opp_id, []).append(score_rate)
+
+            for seat_idx in range(e.seat_count):
+                key = (e.ep, seat_idx)
+                self.memories.pop(key, None)
+                self.opp_memories.pop(key, None)
+                traj = self.open.pop(key, None)
+                if traj is not None and traj.obs:
+                    while len(traj.rewards) < len(traj.obs):
+                        traj.rewards.append(0.0)
+                    outcome = rank_quantile_outcome(e.ranks, seat_idx)
+                    traj.rewards[-1] += self.reward.win * outcome
+                    traj.finished = True
+                    traj.bootstrap_value = 0.0
+                    self.done.append(traj)
+                    self.returns.append(float(sum(traj.rewards)))
+
     def collect(self, steps: int) -> dict[str, Any]:
         self.done, self.returns = [], []
         self.recent_outcomes = {}
@@ -1867,6 +1974,12 @@ class PopulationMAPPORunner:
                     if next_mem_np is not None:
                         self.memories[key] = next_mem_np[g_i : g_i + 1].copy()
                     traj = self.open.setdefault(key, MAPPOTrajectory())
+                    if not traj.primed:
+                        prev_scores = self.step.scores.get(seat.ep)
+                        traj.last_score = int(prev_scores[seat.seat]) if prev_scores else 0
+                        traj.last_rival = self._compute_rival(prev_scores, seat.seat) if prev_scores else 0.0
+                        traj.last_ants = len(seat.obs["mine"])
+                        traj.primed = True
                     traj.obs.append(seat.obs)
                     traj.boards.append(group_boards[g_i : g_i + 1])
                     traj.privileged.append(group_priv[g_i : g_i + 1])
@@ -1876,57 +1989,15 @@ class PopulationMAPPORunner:
                     traj.action_probs.append(ant_probs[at : at + n])
                     traj.action_values.append(np.zeros((n, N_MOVES), dtype=np.float32))
                     traj.values.append(float(values[g_i]))
-                    scores = self.step.scores.get(seat.ep)
-                    traj.last_own_score = float(scores[seat.seat]) if scores else 0.0
-                    traj.last_rival_score = self._compute_rival(scores, seat.seat) if scores else 0.0
-                    traj.last_ants = len(seat.obs["mine"])
-                    traj.last_potential = self.potential_shaping.compute_potential(seat.obs)
+                    traj.potentials.append(self.potential_shaping.compute_potential(seat.obs))
                     at += n
 
+            prev = self.step
             self.step = self.env.step(actions)
-            ended_eps = {e.ep: e for e in self.step.ended}
+            self._reward_and_close(prev)
 
-            for s in self.step.seats:
-                key = (s.ep, s.seat)
-                traj = self.open.get(key)
-                if traj is None:
-                    continue
-                scores = self.step.scores.get(s.ep)
-                own_s = float(scores[s.seat]) if scores else traj.last_own_score
-                rival_s = self._compute_rival(scores, s.seat) if scores else traj.last_rival_score
-                ants_n = len(s.obs["mine"])
-                r_step = (
-                    self.reward.score * (own_s - traj.last_own_score)
-                    - self.reward.rival * (rival_s - traj.last_rival_score)
-                    + self.reward.ants * float(ants_n - traj.last_ants)
-                )
-                traj.rewards.append(r_step)
-                traj.last_own_score = own_s
-                traj.last_rival_score = rival_s
-                traj.last_ants = ants_n
-
-            for ep, e in ended_eps.items():
-                learner_seat, opp_id = self.ep_assignments.pop(ep, (0, self.scheduler.opponent_ids[0]))
-                my_rank = e.ranks[learner_seat]
-                better = sum(1.0 for x in e.ranks if x > my_rank)
-                tied = max(0.0, sum(1.0 for x in e.ranks if x == my_rank) - 1.0)
-                score_rate = (better + 0.5 * tied) / max(1.0, float(e.seat_count - 1))
-                self.recent_outcomes.setdefault(opp_id, []).append(score_rate)
-
-                for seat_idx in range(e.seat_count):
-                    key = (ep, seat_idx)
-                    self.memories.pop(key, None)
-                    self.opp_memories.pop(key, None)
-                    traj = self.open.pop(key, None)
-                    if traj is not None and traj.obs:
-                        while len(traj.rewards) < len(traj.obs):
-                            traj.rewards.append(0.0)
-                        outcome = rank_quantile_outcome(e.ranks, seat_idx)
-                        traj.rewards[-1] += self.reward.win * outcome
-                        traj.finished = True
-                        traj.bootstrap_value = 0.0
-                        self.done.append(traj)
-                        self.returns.append(float(sum(traj.rewards)))
+        if self.open and self.step.groups:
+            self._compute_open_bootstraps()
 
         if self.recent_outcomes:
             self.scheduler.update_scores(self.recent_outcomes)
@@ -1938,24 +2009,16 @@ class PopulationMAPPORunner:
         }
 
     def harvest(self) -> list[MAPPOTrajectory]:
-        for key, traj in self.open.items():
-            if not traj.obs:
-                continue
-            while len(traj.rewards) < len(traj.obs):
-                traj.rewards.append(0.0)
-            traj.bootstrap_value = traj.values[-1] if traj.values else 0.0
-        batch = list(self.done) + [t for t in self.open.values() if t.obs]
-        for t in self.open.values():
-            t.obs.clear()
-            t.boards.clear()
-            t.privileged.clear()
-            t.memories.clear()
-            t.actions.clear()
-            t.logp.clear()
-            t.action_probs.clear()
-            t.action_values.clear()
-            t.rewards.clear()
-            t.values.clear()
+        batch = list(self.done)
+        for key, traj in list(self.open.items()):
+            if len(traj.rewards) >= len(traj.obs) and traj.obs:
+                batch.append(traj)
+                self.open[key] = MAPPOTrajectory(
+                    last_score=traj.last_score,
+                    last_rival=traj.last_rival,
+                    last_ants=traj.last_ants,
+                    primed=True,
+                )
         return batch
 
 
@@ -2359,6 +2422,9 @@ def train_exp182_regime(
                         max_turns=min(max_turns, 300),
                         seed=seed + it,
                         n_eval=2 if smoke else len(opp_ids),
+                        stay_detour_bias=stay_detour_bias,
+                        stay_logit_bias=stay_logit_bias,
+                        arbitrate_rounds=3,
                     )
                     if val_outcomes:
                         scheduler.update_scores(val_outcomes)
@@ -2430,8 +2496,19 @@ def _quick_validation_score(
     max_turns: int = 300,
     seed: int = 1,
     n_eval: int | None = None,
+    stay_detour_bias: float = 0.0,
+    stay_logit_bias: float = 0.0,
+    arbitrate_rounds: int = 3,
 ) -> tuple[float, dict[str, list[float]]]:
     was_training = actor.training
+    orig_detour = float(getattr(actor, "stay_detour_bias", 0.0))
+    orig_rounds = int(getattr(actor, "arbitrate_rounds", 3))
+    head = getattr(getattr(actor, "trunk", actor), "head", None)
+    orig_stay_bias = (
+        float(head.bias[4].item())
+        if (head is not None and getattr(head, "bias", None) is not None and len(head.bias) > 4)
+        else None
+    )
     actor.eval()
     rng = np.random.default_rng(seed)
     pts: list[float] = []
@@ -2439,6 +2516,14 @@ def _quick_validation_score(
     dev = next(actor.parameters()).device
     total_matches = n_eval if n_eval is not None else len(opp_ids)
     try:
+        if hasattr(actor, "stay_detour_bias"):
+            actor.stay_detour_bias = float(stay_detour_bias)
+        if hasattr(actor, "arbitrate_rounds"):
+            actor.arbitrate_rounds = int(arbitrate_rounds)
+        if orig_stay_bias is not None and stay_logit_bias != 0.0:
+            with torch.no_grad():
+                head.bias[4].add_(float(stay_logit_bias))
+
         for idx in range(total_matches):
             m_path = val_maps[idx % len(val_maps)]
             oid = opp_ids[idx % len(opp_ids)]
@@ -2446,7 +2531,7 @@ def _quick_validation_score(
             with Env(waves=1, matches_per_wave=1, max_turns=max_turns, seed=seed + idx, maps=m_path) as env:
                 step = env.reset()
                 mem_actor: torch.Tensor | None = None
-                mem_opp: np.ndarray | None = None
+                opp_memories: dict[int, np.ndarray | None] = {}
                 while not step.ended:
                     actions = [""] * len(step.seats)
                     for i, s in enumerate(step.seats):
@@ -2463,7 +2548,9 @@ def _quick_validation_score(
                                 mv = logits[0, :, rr, cc].argmax(dim=0).cpu().numpy()
                                 actions[i] = orders_from_indices(mv, [len(mine)])[0]
                         else:
-                            ord_s, mem_opp = drv.act_with_state(s.obs, mem_opp, rng)
+                            s_idx = int(s.seat)
+                            ord_s, opp_mem_next = drv.act_with_state(s.obs, opp_memories.get(s_idx), rng)
+                            opp_memories[s_idx] = opp_mem_next
                             actions[i] = ord_s
                     step = env.step(actions)
                 e = step.ended[0]
@@ -2474,5 +2561,12 @@ def _quick_validation_score(
                 pts.append(sr)
                 outcomes_by_opp.setdefault(oid, []).append(sr)
     finally:
+        if hasattr(actor, "stay_detour_bias"):
+            actor.stay_detour_bias = orig_detour
+        if hasattr(actor, "arbitrate_rounds"):
+            actor.arbitrate_rounds = orig_rounds
+        if orig_stay_bias is not None and stay_logit_bias != 0.0:
+            with torch.no_grad():
+                head.bias[4].fill_(orig_stay_bias)
         actor.train(was_training)
     return (float(sum(pts) / len(pts)) if pts else 0.0), outcomes_by_opp

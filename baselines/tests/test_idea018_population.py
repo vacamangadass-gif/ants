@@ -430,3 +430,198 @@ def test_stage2_cli_gpu_lock_and_alloc_conf():
     ns_s2 = ap.parse_args(["run-stage2", "--no-flock", "--init-weights", "runs/exp100/k4/best.pt"])
     assert ns_s2.flock_gpu is False
     assert ns_s2.init_weights == "runs/exp100/k4/best.pt"
+
+
+def test_stage2_mixed_2p_4p_smoke_harvest_psro_and_logit_parity(tmp_path):
+    import json
+    import shutil
+    import onnxruntime as ort
+    import torch
+    from tb_baselines import export, nets
+    from tb_baselines.env import Env
+
+    manifest = pop.DEFAULT_RUNS_DIR / "exp181_opponent_manifest.json"
+    init_pt = pop.resolve_existing_path("runs/exp100/k4/best.pt")
+    maps_root = pop.DEFAULT_RUNS_DIR / "maps"
+    train_2p = next((maps_root / "train").glob("*-2p-*.json"))
+    train_4p = next((maps_root / "train").glob("*-4p-*.json"))
+    val_2p = next((maps_root / "val").glob("*-2p-*.json"))
+    val_4p = next((maps_root / "val").glob("*-4p-*.json"))
+
+    tr_dir = tmp_path / "maps_train"
+    va_dir = tmp_path / "maps_val"
+    tr_dir.mkdir()
+    va_dir.mkdir()
+    for src, dst_dir in ((train_2p, tr_dir), (train_4p, tr_dir), (val_2p, va_dir), (val_4p, va_dir)):
+        shutil.copy2(src, dst_dir / src.name)
+
+    run_dir = tmp_path / "smoke_run"
+    exp_dir = tmp_path / "smoke_export"
+    res = pop.train_exp182_regime(
+        regime="psro_adaptive",
+        seed=101,
+        manifest_path=manifest,
+        train_maps_dir=tr_dir,
+        val_maps_dir=va_dir,
+        out_dir=run_dir,
+        export_dir=exp_dir,
+        init_weights=init_pt,
+        iters=2,
+        critic_warmup_iters=1,
+        rollout_steps=12,
+        waves=2,
+        matches_per_wave=1,
+        max_turns=120,
+        minibatch=16,
+        epochs=1,
+        lr=0.0,
+        stay_detour_bias=6.0,
+        stay_logit_bias=-0.75,
+        device_name="cpu",
+        flock_gpu=False,
+        smoke=True,
+    )
+    history = json.loads((run_dir / "history.json").read_text(encoding="utf-8"))
+    assert len(history) == 3
+    # 即使 episodes == 0，未结束轨迹保留在 batch 中也必须产出真实样本用于更新
+    assert all(int(rec.get("samples", 0)) > 0 for rec in history)
+    assert history[-1]["samples"] > 0
+    assert sum(res["final_scheduler"]["match_counts"].values()) > 0
+    assert res["tinybrains_check"]["ok"] is True
+
+    # 校验校准后验证推理与 best.pt / 导出 ONNX 严格一致（lr=0.0 时权重完全一致）
+    ckpt = torch.load(init_pt, map_location="cpu", weights_only=True)
+    best_ckpt = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=True)
+    spec = dict(export.classes()["micro"])
+    spec.update(ckpt.get("spec", {}))
+    spec.pop("stride", None)
+    val_actor = nets.build(spec, memory="wavefront").eval()
+    val_actor.load_state_dict(ckpt["trunk"], strict=True)
+    val_actor.stay_detour_bias = 6.0
+    val_actor.arbitrate_rounds = 3
+    with torch.no_grad():
+        val_actor.trunk.head.bias[4] += -0.75
+
+    exp_actor = nets.build(spec, memory="wavefront").eval()
+    exp_actor.load_state_dict(best_ckpt["trunk"], strict=True)
+    exp_actor.stay_detour_bias = 6.0
+    exp_actor.arbitrate_rounds = 3
+    with torch.no_grad():
+        exp_actor.trunk.head.bias[4] += -0.75
+
+    with Env(waves=1, matches_per_wave=1, max_turns=20, seed=11, maps=str(val_2p)) as env:
+        step = env.reset()
+        b_np = step.groups[0].boards[:1]
+        h, w = b_np.shape[2], b_np.shape[3]
+        mem_np = np.zeros((1, pop.WAVEFRONT_N_MEMORY, h, w), dtype=np.int8)
+        with torch.no_grad():
+            pt_logits, pt_mem = val_actor(torch.from_numpy(b_np), torch.from_numpy(mem_np))
+            exp_logits, exp_mem = exp_actor(torch.from_numpy(b_np), torch.from_numpy(mem_np))
+        assert np.allclose(pt_logits.numpy(), exp_logits.numpy(), atol=1e-6)
+        assert np.array_equal(pt_mem.numpy(), exp_mem.numpy())
+        sess = ort.InferenceSession(str(exp_dir / "model.onnx"), providers=["CPUExecutionProvider"])
+        pol_ort, mem_ort = sess.run(["policy", "memory"], {"board": b_np, "memory_in": mem_np})
+        assert np.array_equal(pt_mem.numpy(), mem_ort)
+        mine = step.seats[0].obs["mine"]
+        assert len(mine) > 0
+        rr = [r for r, _ in mine]
+        cc = [c for _, c in mine]
+        pt_mine = pt_logits[0][:, rr, cc].numpy()
+        ort_mine = pol_ort[0][:, rr, cc]
+        assert np.allclose(pt_mine, ort_mine, atol=5e-2, rtol=1e-2)
+        assert np.array_equal(pt_mine.argmax(axis=0), ort_mine.argmax(axis=0))
+
+
+def test_runner_terminal_reward_early_elimination_and_val_per_seat_opp_memory(tmp_path):
+    import torch
+    from tb_baselines import export, nets
+    from tb_baselines.env import Ended, Group, Seat, Step
+    from tb_baselines.train.mappo import MAPPOTrajectory, RewardConfig
+
+    manifest = pop.DEFAULT_RUNS_DIR / "exp181_opponent_manifest.json"
+    train_opps = pop.load_opponents_by_split(manifest, split="train")
+    opp_drivers = {
+        e["opponent_id"]: pop.CompliantONNXOpponentDriver(pop.resolve_opponent_model_dir(e), name=e["opponent_id"])
+        for e in train_opps[:2]
+    }
+    opp_ids = list(opp_drivers.keys())
+    val_4p = str(next((pop.DEFAULT_RUNS_DIR / "maps" / "val").glob("*-4p-*.json")))
+
+    init_pt = pop.resolve_existing_path("runs/exp100/k4/best.pt")
+    ckpt = torch.load(init_pt, map_location="cpu", weights_only=True)
+    spec = dict(export.classes()["micro"])
+    spec.update(ckpt.get("spec", {}))
+    spec.pop("stride", None)
+    actor = nets.build(spec, memory="wavefront")
+    actor.load_state_dict(ckpt["trunk"], strict=True)
+
+    # 1) 验证 _quick_validation_score 在 4p 棋盘上隔离多席位对手记忆并完整恢复 actor 参数
+    orig_bias4 = float(actor.trunk.head.bias[4].item())
+    actor.train()
+    mean_sr, by_opp = pop._quick_validation_score(
+        actor,
+        [val_4p],
+        opp_drivers,
+        opp_ids,
+        max_turns=25,
+        seed=5,
+        n_eval=1,
+        stay_detour_bias=6.0,
+        stay_logit_bias=-0.75,
+        arbitrate_rounds=3,
+    )
+    assert 0.0 <= mean_sr <= 1.0
+    assert sum(len(v) for v in by_opp.values()) == 1
+    assert actor.training is True
+    assert float(actor.stay_detour_bias) == 0.0
+    assert abs(float(actor.trunk.head.bias[4].item()) - orig_bias4) < 1e-6
+
+    # 2) 验证 4p 中途淘汰与终局奖励结算不丢失最后一步得分变化
+    class _DummyEnv:
+        def __init__(self, first_step):
+            self._first = first_step
+
+        def reset(self):
+            return self._first
+
+    s_obs = {"size": [8, 8], "mine": [[1, 1], [1, 2]]}
+    prev_step = Step(
+        seats=[
+            Seat(ep=7, seat=0, wave=0, match=0, turn=4, obs=s_obs),
+            Seat(ep=7, seat=1, wave=0, match=0, turn=4, obs=s_obs),
+            Seat(ep=7, seat=2, wave=0, match=0, turn=4, obs=s_obs),
+            Seat(ep=8, seat=0, wave=1, match=0, turn=4, obs=s_obs),
+            Seat(ep=8, seat=1, wave=1, match=0, turn=4, obs=s_obs),
+        ],
+        groups=[Group(size=(8, 8), indices=[0, 1, 2, 3, 4], boards=np.zeros((5, 7, 8, 8), dtype=np.int8))],
+        scores={7: [2, 2, 2, 2], 8: [2, 2, 2, 2]},
+        ended=[],
+        turn=4,
+    )
+    model = pop.ActorCriticWithSeparateCritic(actor, privileged_dim=11, critic_channels=40)
+    sched = pop.MixtureOpponentScheduler(opp_ids, regime="psro_adaptive", seed=3)
+    runner = pop.PopulationMAPPORunner(model, _DummyEnv(prev_step), torch.device("cpu"), RewardConfig(score=1.0, ants=0.02, win=2.0), opp_drivers, sched)
+    runner.ep_assignments = {7: (0, opp_ids[0]), 8: (0, opp_ids[1])}
+    t7 = MAPPOTrajectory(obs=[s_obs], last_score=2, last_rival=2.0, last_ants=2, primed=True)
+    t8 = MAPPOTrajectory(obs=[s_obs], last_score=2, last_rival=2.0, last_ants=2, primed=True)
+    runner.open = {(7, 0): t7, (8, 0): t8}
+    runner.opp_memories[(7, 2)] = np.zeros((1, 2, 8, 8), dtype=np.int8)
+
+    # ep=7 中途淘汰 seat 0 和 seat 2（ep 未结束）；ep=8 终局且 seat 0 得分增至 5 (+3 终局加分)
+    runner.step = Step(
+        seats=[Seat(ep=7, seat=1, wave=0, match=0, turn=5, obs=s_obs)],
+        groups=[],
+        scores={7: [1, 3, 2, 2]},
+        ended=[Ended(ep=8, seat_count=4, ranks=[1, 2, 2, 2], scores=[5, 0, 0, 0], reason="solo", turns=5, map="m", map_id="m", seed=1)],
+        turn=5,
+    )
+    runner._reward_and_close(prev_step)
+    assert (7, 0) not in runner.open
+    assert (7, 2) not in runner.opp_memories
+    assert (8, 0) not in runner.open
+    assert len(runner.done) == 2
+    # ep=7: ds=-1, d_ants=-2 (-0.04), early win=-2.0 -> -3.04
+    assert abs(t7.rewards[-1] - (-1.0 - 0.04 - 2.0)) < 1e-6
+    # ep=8: ds=+3, d_ants=-2 (-0.04), win=+2.0 -> +4.96
+    assert abs(t8.rewards[-1] - (3.0 - 0.04 + 2.0)) < 1e-6
+    assert runner.recent_outcomes[opp_ids[1]] == [1.0]
