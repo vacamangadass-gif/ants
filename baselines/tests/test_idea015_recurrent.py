@@ -45,7 +45,7 @@ from tools import run_idea015
 warnings.filterwarnings("ignore", category=UserWarning, message=".*CUDA initialization.*")
 warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*legacy TorchScript-based ONNX export.*")
 
-MAIN_REPO = Path("/home/host/project/ants")
+MAIN_REPO = run_idea015.resolve_project_root()
 SCRATCH_ROOT = MAIN_REPO / "runs" / "idea015" / "tmp" / "pytest_artifacts"
 
 
@@ -551,4 +551,50 @@ class TestStage2CLIReadiness:
         assert res["export"]["pass_all_gates"] is True
         assert res["export"]["pytorch_ort_parity"]["max_action_flips"] == 0
         assert res["export"]["pytorch_ort_parity"]["max_mem_i8_diff"] == 0
+
+    def test_4090_root_resolution_and_cli_overrides(self):
+        sim_root = SCRATCH_ROOT / "sim_4090_root"
+        if sim_root.exists():
+            shutil.rmtree(sim_root)
+        (sim_root / "data").mkdir(parents=True)
+        (sim_root / "models").mkdir(parents=True)
+        (sim_root / "runs" / "idea015").mkdir(parents=True)
+        fake_data = sim_root / "data" / "exp100_agg_k4.jsonl.gz"
+        fake_data.write_bytes(b"")
+
+        root, rdir, mdir, lpath = run_idea015.resolve_runtime_paths(work_root=sim_root)
+        assert root == sim_root.resolve()
+        assert rdir == (sim_root / "runs" / "idea015").resolve()
+        assert mdir == (sim_root / "models").resolve()
+        assert lpath == (sim_root / "runs" / "cluster_locks" / "local_gpu.lock").resolve()
+        assert run_idea015.resolve_default_data_path(sim_root) == fake_data.resolve()
+
+        custom_runs = SCRATCH_ROOT / "custom_runs_4090"
+        custom_models = SCRATCH_ROOT / "custom_models_4090"
+        parsed = run_idea015.build_parser().parse_args([
+            "--exp", "EXP-151",
+            "--profile", "4090",
+            "--work-root", str(sim_root),
+            "--runs-dir", str(custom_runs),
+            "--models-root", str(custom_models),
+            "--device", "cpu",
+        ])
+        assert parsed.profile == "4090"
+        assert parsed.work_root == sim_root
+        assert parsed.runs_dir == custom_runs
+        assert parsed.models_root == custom_models
+        assert parsed.device == "cpu"
+
+        reg = None
+        orig_tmpdir = os.environ.get("TMPDIR")
+        orig_reg = os.environ.get("TINYBRAINS_REGISTRY")
+        try:
+            reg = run_idea015.ensure_runtime_env(work_root=sim_root, runs_dir=custom_runs)
+            assert reg.exists()
+            assert os.environ["TMPDIR"] == str((custom_runs / "tmp").resolve())
+        finally:
+            if orig_tmpdir is not None:
+                os.environ["TMPDIR"] = orig_tmpdir
+            if orig_reg is not None:
+                os.environ["TINYBRAINS_REGISTRY"] = orig_reg
 

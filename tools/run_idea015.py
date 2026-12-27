@@ -38,9 +38,47 @@ from tb_baselines.idea015_recurrent import (
 )
 from tb_baselines.train import bc as bc_mod
 
+def resolve_project_root(explicit_root: Path | None = None) -> Path:
+    """解析运行根目录：显式参数优先，其次工作树回退主仓库，否则直接锚定当前仓库根目录。"""
+    if explicit_root is not None:
+        return explicit_root.resolve()
+    env_root = os.environ.get("ANTS_WORK_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    if _REPO_ROOT.parent.parent.name == "worktrees":
+        host_main = Path("/home/host/project/ants")
+        if host_main.exists():
+            return host_main
+    return _REPO_ROOT
+
+
+def resolve_runtime_paths(
+    work_root: Path | None = None,
+    runs_dir: Path | None = None,
+    models_root: Path | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    """统一解析根目录、实验输出目录、模型输出目录与本地 GPU 锁路径。"""
+    root = resolve_project_root(work_root)
+    resolved_runs = runs_dir.resolve() if runs_dir is not None else (root / "runs" / "idea015")
+    resolved_models = models_root.resolve() if models_root is not None else (root / "models")
+    lock_path = root / "runs" / "cluster_locks" / "local_gpu.lock"
+    return root, resolved_runs, resolved_models, lock_path
+
+
+def resolve_default_data_path(work_root: Path | None = None) -> Path:
+    """优先解析已同步的 exp100_agg_k4 数据集，缺失时回退 exp100_d0。"""
+    root = resolve_project_root(work_root)
+    for name in ("exp100_agg_k4.jsonl.gz", "exp100_d0.jsonl.gz"):
+        for base in (root, _REPO_ROOT):
+            cand = base / "data" / name
+            if cand.exists():
+                return cand.resolve()
+    return (root / "data" / "exp100_agg_k4.jsonl.gz").resolve()
+
+
 EXPECTED_HEX_DIGEST = "819166e7918117a1cbbd67dc042e7368a076a2dd45cea5122683983912d591e1"
 EXPECTED_DIGEST = f"sha256:{EXPECTED_HEX_DIGEST}"
-MAIN_PROJECT_ROOT = Path("/home/host/project/ants")
+MAIN_PROJECT_ROOT = resolve_project_root()
 RUNS_DIR = MAIN_PROJECT_ROOT / "runs" / "idea015"
 MODELS_ROOT = MAIN_PROJECT_ROOT / "models"
 LOCAL_GPU_LOCK = MAIN_PROJECT_ROOT / "runs" / "cluster_locks" / "local_gpu.lock"
@@ -53,32 +91,41 @@ WAVEFRONT_FLAT_BYTES = 102_400
 WAVEFRONT_CELL_BYTES = 1
 
 
-def resolve_existing_path(rel_path: str) -> Path:
-    """优先从当前 worktree 解析路径，缺失时回退到主仓库只读资产路径。"""
-    for base in (_REPO_ROOT, MAIN_PROJECT_ROOT):
+def resolve_existing_path(rel_path: str, work_root: Path | None = None) -> Path:
+    """优先从当前仓库解析路径，缺失时回退到解析后的工作根目录。"""
+    root = resolve_project_root(work_root)
+    candidates = [_REPO_ROOT] if root == _REPO_ROOT else [_REPO_ROOT, root]
+    for base in candidates:
         cand = base / rel_path
         if cand.exists():
             return cand.resolve()
-    raise FileNotFoundError(f"未找到资产路径 '{rel_path}'（已检查 {_REPO_ROOT} 与 {MAIN_PROJECT_ROOT}）")
+    raise FileNotFoundError(f"未找到资产路径 '{rel_path}'（已检查 {[str(c) for c in candidates]}）")
 
 
-def ensure_runtime_env() -> Path:
-    """配置并校验 TINYBRAINS_REGISTRY 与引擎 SHA-256 摘要，保证 TMPDIR 指向实验运行目录。"""
-    tmp_dir = RUNS_DIR / "tmp"
+def ensure_runtime_env(work_root: Path | None = None, runs_dir: Path | None = None) -> Path:
+    """配置并校验 TINYBRAINS、TINYBRAINS_REGISTRY 与引擎 SHA-256 摘要，保证 TMPDIR 指向实验运行目录。"""
+    root, resolved_runs, _, _ = resolve_runtime_paths(work_root=work_root, runs_dir=runs_dir)
+    tmp_dir = resolved_runs / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    tb_env = os.environ.get("TINYBRAINS")
+    if not (tb_env and Path(tb_env).exists()) and shutil.which("tinybrains") is None:
+        local_bin = root / "bin" / "tinybrains"
+        if local_bin.exists():
+            os.environ["TINYBRAINS"] = str(local_bin.resolve())
 
     reg_env = os.environ.get("TINYBRAINS_REGISTRY")
     if reg_env and Path(reg_env).exists():
         reg_path = Path(reg_env).resolve()
     else:
-        reg_path = resolve_existing_path("baselines/games.toml")
+        reg_path = resolve_existing_path("baselines/games.toml", work_root=root)
         os.environ["TINYBRAINS_REGISTRY"] = str(reg_path)
 
     wasm_path = (reg_path.parent.parent / "dist" / "tb-ants.wasm").resolve()
     if not wasm_path.exists():
-        wasm_path = resolve_existing_path("dist/tb-ants.wasm")
+        wasm_path = resolve_existing_path("dist/tb-ants.wasm", work_root=root)
     actual = hashlib.sha256(wasm_path.read_bytes()).hexdigest()
     if actual != EXPECTED_HEX_DIGEST:
         raise RuntimeError(f"引擎摘要不匹配：期望 {EXPECTED_HEX_DIGEST}，实际 {actual}")
@@ -439,10 +486,16 @@ def export_and_probe_model(
     return result
 
 
-def run_exp150(out_dir: Path | None = None, seed: int = 20261227) -> dict[str, Any]:
+def run_exp150(
+    out_dir: Path | None = None,
+    seed: int = 20261227,
+    work_root: Path | None = None,
+    runs_dir: Path | None = None,
+) -> dict[str, Any]:
     """执行 EXP-150 零重训 ONNX 探针扫描，实测初始化器共享、节点膨胀、字节余量与 128x128 时延，标定 K_max。"""
-    ensure_runtime_env()
-    exp_dir = out_dir or (RUNS_DIR / "exp150")
+    _, resolved_runs, _, _ = resolve_runtime_paths(work_root=work_root, runs_dir=runs_dir)
+    ensure_runtime_env(work_root=work_root, runs_dir=resolved_runs)
+    exp_dir = out_dir or (resolved_runs / "exp150")
     probes_dir = exp_dir / "probes"
     if probes_dir.exists():
         shutil.rmtree(probes_dir)
@@ -1136,7 +1189,7 @@ def eval_same_seed_h2h(
 
 def run_stage2_experiment(
     exp_id: str,
-    data_path: Path,
+    data_path: Path | None,
     seeds: list[int],
     epochs: int,
     batch_size: int,
@@ -1147,18 +1200,30 @@ def run_stage2_experiment(
     resume: bool,
     eval_h2h: bool,
     max_turns_eval: int,
+    work_root: Path | None = None,
+    runs_dir: Path | None = None,
+    models_root: Path | None = None,
+    target_device: str | torch.device | None = None,
 ) -> dict[str, Any]:
     """执行指定 Stage 2 实验（EXP-151..EXP-155）的 3 种子训练、导出校验与统计汇总。"""
-    ensure_runtime_env()
+    root, resolved_runs, resolved_models, lock_path = resolve_runtime_paths(
+        work_root=work_root,
+        runs_dir=runs_dir,
+        models_root=models_root,
+    )
+    ensure_runtime_env(work_root=root, runs_dir=resolved_runs)
+    resolved_data = data_path.resolve() if data_path is not None else resolve_default_data_path(root)
+    if not resolved_data.exists():
+        raise FileNotFoundError(f"训练数据集不存在: {resolved_data}")
     if batch_size > 64 and use_gpu_lock:
         raise ValueError(f"本地 GPU 受控模式要求 batch_size <= 64，当前为 {batch_size}")
 
     exp_key = exp_id.lower().replace("-", "")
-    exp_run_dir = RUNS_DIR / exp_key
+    exp_run_dir = resolved_runs / exp_key
     exp_run_dir.mkdir(parents=True, exist_ok=True)
     variants = get_experiment_variants(exp_id)
 
-    rows = bc_mod.Rows(data_path)
+    rows = bc_mod.Rows(resolved_data)
     need_wf = any(v.memory == "wavefront" for v in variants)
     if need_wf:
         wf_probe = build_idea015_model(variants[0].cfg if variants[0].memory == "wavefront" else {"arch": "res_trunk", "channels": 16, "blocks": 1}, memory="wavefront").eval()
@@ -1172,12 +1237,12 @@ def run_stage2_experiment(
         val_idx = val_idx[: min(len(val_idx), 32)]
 
     results_by_variant: dict[str, list[dict[str, Any]]] = {}
-    with _acquire_gpu_lock(use_gpu_lock, LOCAL_GPU_LOCK):
+    with _acquire_gpu_lock(use_gpu_lock, lock_path):
         for var in variants:
             var_runs = []
             for s in seeds:
                 run_sub = exp_run_dir / var.variant_id / f"seed_{s}"
-                model_sub = MODELS_ROOT / f"idea015_{exp_key}_{var.variant_id}_s{s}"
+                model_sub = resolved_models / f"idea015_{exp_key}_{var.variant_id}_s{s}"
                 res = train_single_variant(
                     variant=var,
                     rows=rows,
@@ -1195,14 +1260,15 @@ def run_stage2_experiment(
                     stay_logit_bias=-0.75,
                     arbitrate_rounds=3,
                     resume=resume,
+                    target_device=target_device,
                 )
                 var_runs.append(res)
             results_by_variant[var.variant_id] = var_runs
 
     # 汇总 3 种子验证损失均值/方差、梯度尖峰率与可选 H2H 评测
     summary_variants: dict[str, Any] = {}
-    baseline_model_dir = MODELS_ROOT / "exp100_cal"
-    eval_maps_dir = resolve_existing_path("benchmarks/maps_2p")
+    baseline_model_dir = resolved_models / "exp100_cal"
+    eval_maps_dir = resolve_existing_path("benchmarks/maps_2p", work_root=root)
     eval_maps = sorted(eval_maps_dir.glob("*.json"))[: (2 if smoke else 10)]
 
     for vid, runs in results_by_variant.items():
@@ -1238,7 +1304,8 @@ def run_stage2_experiment(
     report = {
         "exp_id": exp_id,
         "smoke": smoke,
-        "data_path": str(data_path),
+        "work_root": str(root),
+        "data_path": str(resolved_data),
         "seeds": seeds,
         "variants": summary_variants,
     }
@@ -1256,12 +1323,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="待执行实验编号",
     )
     ap.add_argument("--profile", choices=["local", "4090"], default="local", help="运行环境配置：local 启用 flock 与显存保护")
-    ap.add_argument("--data", type=Path, default=MAIN_PROJECT_ROOT / "data" / "exp100_d0.jsonl.gz")
+    ap.add_argument("--work-root", "--out-root", dest="work_root", type=Path, default=None, help="覆盖工作根目录（4090 或自定义同步目录）")
+    ap.add_argument("--runs-dir", type=Path, default=None, help="覆盖实验日志与中间结果目录")
+    ap.add_argument("--models-root", type=Path, default=None, help="覆盖模型导出输出目录")
+    ap.add_argument("--data", type=Path, default=None, help="训练数据集路径（缺省自动匹配 exp100_agg_k4 或 exp100_d0）")
     ap.add_argument("--seeds", default="0,1,2", help="逗号分隔的独立训练种子列表")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--bc-workers", type=int, default=0)
+    ap.add_argument("--device", default=None, help="显式指定训练设备（如 cpu/cuda）")
     ap.add_argument("--no-gpu-lock", action="store_true", help="显式关闭本地 flock（仅 4090 或外层已持有锁时使用）")
     ap.add_argument("--smoke", action="store_true", help="轻量冒烟模式（仅截断样本数验证流水线连通性）")
     ap.add_argument("--resume", action="store_true", help="复用已完成检查点")
@@ -1274,7 +1345,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.exp == "EXP-150":
-        run_exp150(out_dir=args.out_dir)
+        run_exp150(out_dir=args.out_dir, work_root=args.work_root, runs_dir=args.runs_dir)
         return
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
@@ -1297,6 +1368,10 @@ def main(argv: list[str] | None = None) -> None:
         resume=args.resume,
         eval_h2h=args.eval_h2h,
         max_turns_eval=max_turns_eval,
+        work_root=args.work_root,
+        runs_dir=args.runs_dir,
+        models_root=args.models_root,
+        target_device=args.device,
     )
 
 
