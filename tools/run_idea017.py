@@ -467,12 +467,13 @@ def _run_rl_multiseed(args: argparse.Namespace, policy_space: str, exp_tag: str)
             )
             exported.append({"seed": s, "model_dir": str(m_dir), "metrics": m_metrics})
 
+    rel_eval_bias = float(args.eval_stay_logit_bias) - float(args.train_stay_logit_bias)
     blind_eval = evaluate_blind_multiseed(
         seed_runs,
         baseline_weights_path=exp100_pt,
         blind_boards=blind_boards,
         dev=dev,
-        cand_stay_logit_bias=args.eval_stay_logit_bias,
+        cand_stay_logit_bias=rel_eval_bias,
         base_stay_logit_bias=-0.75,
         max_turns=args.max_turns,
         seed_base=args.seed + 9000,

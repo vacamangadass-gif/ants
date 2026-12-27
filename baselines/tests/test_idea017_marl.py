@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import onnxruntime as ort
 import pytest
 import torch
 
@@ -36,11 +37,13 @@ from tb_baselines.idea017_marl import (
     collect_exp172_paired_datasets,
     compute_legal_action_mask,
     decompose_exp170_m72,
+    evaluate_blind_multiseed,
     evaluate_onnx_vs_opponent_cli,
     export_idea017_model,
     holm_bonferroni,
     load_board_entries,
     load_rows_with_wf_sidecar,
+    load_wavefront_actor,
     plackett_luce_log_prob,
     sample_plackett_luce_rankings,
     select_best_val_checkpoint,
@@ -52,7 +55,7 @@ from tb_baselines.idea017_marl import (
 )
 from tb_baselines.planes import N_MOVES, N_PLANES, encode
 from tb_baselines.train.mappo import ActorCriticWithSeparateCritic, RewardConfig, _AntIndex
-from tools.run_idea017 import _check_exp173_gate, _resolve_asset, build_parser
+from tools.run_idea017 import _check_exp173_gate, _resolve_asset, _run_rl_multiseed, build_parser
 
 
 def _main_asset_root() -> Path:
@@ -514,3 +517,102 @@ def test_onnx_cli_eval_and_portable_root(tmp_path: Path) -> None:
     assert res["overall"]["prop_vs_arb_flip_rate"] == MISSING
     assert isinstance(res["overall"]["hold_rate"], float)
     assert isinstance(res["overall"]["combat_kills"], float)
+
+
+def test_rl_multiseed_single_bias_consistency_across_val_blind_and_onnx(tmp_path: Path) -> None:
+    # 回归测试（#56）：train_stay_logit_bias=-0.75, eval_stay_logit_bias=-0.75 时，
+    # train_idea017_rl 验证加载、_run_rl_multiseed 盲测调用与 export_idea017_model 导出 ONNX 的候选策略 logits 必须严格一致
+    from types import SimpleNamespace
+
+    pt = _make_dummy_wavefront_pt(tmp_path / "init.pt")
+    tiny_src = json.loads((_REPO_ROOT / "maps" / "basic-tiny-2p.json").read_text(encoding="utf-8"))
+    proc_dir = tmp_path / "proc"
+    live_dir = tmp_path / "live"
+    ood_dir = tmp_path / "ood"
+    proc_dir.mkdir()
+    live_dir.mkdir()
+    ood_dir.mkdir()
+
+    # 构造拓扑互不相同的 train / val / blind 三分棋盘（满足 +12,+12 平移对称且 RLE 长度=576）
+    (proc_dir / "small-open-2p-1h.json").write_text(json.dumps(tiny_src), encoding="utf-8")
+    live_map_a = dict(tiny_src)
+    live_map_a["id"] = "tiny-cave-2p-1h"
+    live_map_a["water"] = [0, 576]
+    (live_dir / "tiny-cave-2p-1h.json").write_text(json.dumps(live_map_a), encoding="utf-8")
+    live_map_b = dict(tiny_src)
+    live_map_b["id"] = "tiny-maze-2p-1h"
+    live_map_b["water"] = [1, 2, 0, 298, 1, 2, 0, 274]
+    (live_dir / "tiny-maze-2p-1h.json").write_text(json.dumps(live_map_b), encoding="utf-8")
+
+    out_dir = tmp_path / "rl_run"
+    models_out = tmp_path / "models_out"
+    args = SimpleNamespace(
+        out_dir=out_dir,
+        init_pt=pt,
+        proc_maps=proc_dir,
+        live_maps=live_dir,
+        ood_maps=ood_dir,
+        models_root=tmp_path,
+        models_out_root=models_out,
+        cpu=True,
+        opponents="anchor",
+        seeds="11",
+        train_stay_logit_bias=-0.75,
+        eval_stay_logit_bias=-0.75,
+        critic_warmup_iters=0,
+        iters=1,
+        rollout=4,
+        waves=1,
+        matches_per_wave=1,
+        max_turns=6,
+        epochs=1,
+        minibatch=2,
+        lr=0.0,
+        critic_lr=0.0,
+        kl_coef=0.0,
+        target_kl=0.0,
+        val_interval=1,
+        export_models=True,
+        seed=20261227,
+    )
+    rep = _run_rl_multiseed(args, policy_space="plackett_luce_arbitrated", exp_tag="exp173")
+    best_val_pt = out_dir / "exp173_s11" / "best_val_match.pt"
+    assert best_val_pt.exists()
+
+    # 1) 验证 train_stay_logit_bias=-0.75 已烘焙入 best_val_match.pt，且相对偏置 0.0 与基线加载 -0.75 严格等价
+    ref_actor, _ = load_wavefront_actor(pt, torch.device("cpu"), stay_logit_bias=-0.75, arbitrate_rounds=3, stay_detour_bias=6.0)
+    val_actor, _ = load_wavefront_actor(best_val_pt, torch.device("cpu"), stay_logit_bias=0.0, arbitrate_rounds=3, stay_detour_bias=6.0)
+    dbl_actor, _ = load_wavefront_actor(best_val_pt, torch.device("cpu"), stay_logit_bias=-0.75, arbitrate_rounds=3, stay_detour_bias=6.0)
+
+    h, w = int(tiny_src["rows"]), int(tiny_src["cols"])
+    board = torch.zeros((1, N_PLANES, h, w), dtype=torch.int8)
+    board[0, 6] = 1
+    board[0, 0, 5, 5] = 1
+    mem = torch.zeros((1, 6, h, w), dtype=torch.int8)
+    with torch.no_grad():
+        ref_logits, _ = ref_actor(board, mem)
+        val_logits, _ = val_actor(board, mem)
+        dbl_logits, _ = dbl_actor(board, mem)
+    assert torch.allclose(ref_logits, val_logits, atol=1e-5)
+    assert float((val_logits[0, 4, 5, 5] - dbl_logits[0, 4, 5, 5]).item()) > 0.7
+
+    # 2) 验证 export_idea017_model 导出的 ONNX 推理输出与上述验证 logits 严格一致
+    onnx_dir = models_out / "idea017_exp173_s11"
+    sess = ort.InferenceSession(str(onnx_dir / "model.onnx"), providers=["CPUExecutionProvider"])
+    ort_logits, _ = sess.run(None, {"board": board.numpy(), "memory_in": mem.numpy()})
+    assert np.allclose(ort_logits, val_logits.numpy(), atol=1e-4)
+
+    # 3) 验证 _run_rl_multiseed 产生的盲测结果与 rel_eval_bias=0.0 的 evaluate_blind_multiseed 严格一致
+    blind_boards = split_heldout_val_and_blind(live_dir, proc_dir=proc_dir, ood_dir=ood_dir)["blind"]
+    expected_blind = evaluate_blind_multiseed(
+        [(11, best_val_pt)],
+        baseline_weights_path=pt,
+        blind_boards=blind_boards,
+        dev=torch.device("cpu"),
+        cand_stay_logit_bias=0.0,
+        base_stay_logit_bias=-0.75,
+        max_turns=6,
+        seed_base=args.seed + 9000,
+    )
+    assert rep["blind_eval"]["per_seed"]["11"]["overall"] == expected_blind["per_seed"]["11"]["overall"]
+    assert rep["blind_eval"]["candidate_weighted_rank_pct_mean"] == expected_blind["candidate_weighted_rank_pct_mean"]
