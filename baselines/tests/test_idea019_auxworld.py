@@ -439,3 +439,71 @@ def test_collect_aux_with_stateful_onnx_opponents_and_memory_isolation(tmp_path:
     assert audit["overall"]["rows"] >= 30
     assert audit["episode_split_audit"]["zero_train_val_leakage"] is True
     assert run_idea019._DEFAULT_ANTS_ROOT.exists()
+
+
+def test_exp193_groups_batches_by_seat_count_across_mixed_boards(tmp_path: Path) -> None:
+    # 1. 验证 _build_exp193_batch_tasks 将 2p/3p/4p/6p/8p 行严格按 seat_count 分桶且限制并发 <= 2
+    synth_rows = [
+        {"id": f"m-{sc}p-{i}", "seat_count": sc}
+        for sc in (2, 3, 4, 6, 8)
+        for i in range(3)
+    ]
+    tasks, actual_workers = run_idea019._build_exp193_batch_tasks(
+        synth_rows,
+        replays_dir=tmp_path,
+        max_turns=10,
+        registry_path="dummy.toml",
+        workers=4,
+    )
+    assert actual_workers == 2
+    assert len(tasks) == 10
+    seen_ids: list[str] = []
+    for tag, chunk, _, _, _ in tasks:
+        sc_set = {int(r["seat_count"]) for r in chunk}
+        assert len(sc_set) == 1
+        sc_only = next(iter(sc_set))
+        assert tag.startswith(f"{sc_only}p_w")
+        seen_ids.extend(r["id"] for r in chunk)
+    assert sorted(seen_ids) == sorted(r["id"] for r in synth_rows)
+
+    # 2. 使用真实 tinybrains 端到端验证混合 2p (不同尺寸)/4p/6p 棋盘在 workers=2 下成功执行
+    train_maps_dir = tmp_path / "train_maps"
+    train_maps_dir.mkdir(parents=True, exist_ok=True)
+    for m_rel in ("maps/basic-tiny-2p.json", "maps/basic-small-3p.json"):
+        src = _resolve_main_asset(m_rel)
+        (train_maps_dir / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    mixed_blind = tmp_path / "mixed_blind"
+    mixed_blind.mkdir(parents=True, exist_ok=True)
+    for m_rel in (
+        "benchmarks/maps_2p/tiny-open-2p-1h.json",
+        "benchmarks/maps_2p/small-rooms-2p-1h.json",
+        "maps/basic-medium-4p.json",
+        "maps/basic-large-6p.json",
+    ):
+        src = _resolve_main_asset(m_rel)
+        (mixed_blind / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    exp100_cal = _resolve_main_asset("models/exp100_cal")
+    exp085_fix = _resolve_main_asset("models/exp085_fix")
+    exp033 = _resolve_main_asset("models/exp033")
+
+    rep_mixed = run_idea019.main([
+        "exp193",
+        "--candidates", str(exp100_cal),
+        "--baseline", str(exp033),
+        "--maps", str(mixed_blind),
+        "--train-maps-dir", str(train_maps_dir),
+        "--opponents", str(exp085_fix),
+        "--max-turns", "15",
+        "--trials-2p", "1",
+        "--trials-multiseat", "1",
+        "--workers", "2",
+        "--replays-dir", str(tmp_path / "mixed_replays"),
+        "--out", str(tmp_path / "exp193_mixed.json"),
+    ])
+    assert rep_mixed["maps_count"] == 4
+    assert rep_mixed["matches_played"] == 8
+    assert rep_mixed["models"]["exp100_cal"]["matches"] == 4
+    assert rep_mixed["models"]["exp033"]["matches"] == 4
+    assert "exp100_cal" in rep_mixed["comparisons"]

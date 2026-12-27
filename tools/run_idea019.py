@@ -395,16 +395,46 @@ def _run_tinybrains_batch(task: tuple[str, list[dict[str, Any]], Path, int, str]
     )
     env = os.environ.copy()
     env["TINYBRAINS_REGISTRY"] = registry
-    subprocess.run(
+    res = subprocess.run(
         [export.cli(), str(batch_file), "--out", str(replays_dir)],
         cwd=str(_REPO_ROOT),
         env=env,
         capture_output=True,
         text=True,
-        check=True,
     )
+    if res.returncode != 0:
+        raise RuntimeError(f"tinybrains 批次 {tag} 执行失败 (rc={res.returncode}):\n{res.stderr or res.stdout}")
     batch_file.unlink(missing_ok=True)
     return len(rows)
+
+
+def _build_exp193_batch_tasks(
+    rows: list[dict[str, Any]],
+    replays_dir: Path,
+    max_turns: int,
+    registry_path: str,
+    workers: int,
+) -> tuple[list[tuple[str, list[dict[str, Any]], Path, int, str]], int]:
+    if not rows:
+        raise ValueError("EXP-193 生成对局列表为空，请检查 --trials-2p 与 --trials-multiseat 参数")
+    # tinybrains 要求单波 batch 仅含单一 seat_count，按席位数分桶后再交错切分
+    by_sc: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_sc[int(r["seat_count"])].append(r)
+
+    worker_cap = max(1, min(int(workers), 2))
+    tasks: list[tuple[str, list[dict[str, Any]], Path, int, str]] = []
+    tid = 0
+    for sc, sc_rows in sorted(by_sc.items()):
+        n_buckets = min(worker_cap, len(sc_rows))
+        buckets: list[list[dict[str, Any]]] = [[] for _ in range(n_buckets)]
+        for idx, row in enumerate(sc_rows):
+            buckets[idx % n_buckets].append(row)
+        for bucket in buckets:
+            tasks.append((f"{sc}p_w{tid}", bucket, replays_dir, int(max_turns), registry_path))
+            tid += 1
+    actual_workers = max(1, min(worker_cap, len(tasks)))
+    return tasks, actual_workers
 
 
 def cmd_exp193(args: argparse.Namespace) -> dict[str, Any]:
@@ -493,10 +523,14 @@ def cmd_exp193(args: argparse.Namespace) -> dict[str, Any]:
         shutil.rmtree(replays_dir)
     replays_dir.mkdir(parents=True, exist_ok=True)
 
-    n_workers = max(1, min(int(args.workers), 2, len(rows)))
-    chunks = [rows[i::n_workers] for i in range(n_workers)]
-    tasks = [(f"w{i}", ch, replays_dir, int(args.max_turns), registry_path) for i, ch in enumerate(chunks) if ch]
-    with ProcessPoolExecutor(max_workers=len(tasks), mp_context=mp.get_context("spawn")) as pool:
+    tasks, actual_workers = _build_exp193_batch_tasks(
+        rows,
+        replays_dir=replays_dir,
+        max_turns=int(args.max_turns),
+        registry_path=registry_path,
+        workers=int(args.workers),
+    )
+    with ProcessPoolExecutor(max_workers=actual_workers, mp_context=mp.get_context("spawn")) as pool:
         list(pool.map(_run_tinybrains_batch, tasks))
 
     dist_dir = resolve_dist_dir(args.dist_dir, work_root=_REPO_ROOT)
