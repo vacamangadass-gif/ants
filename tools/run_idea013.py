@@ -48,6 +48,7 @@ from tb_baselines.idea013_traffic import (
     run_env_matches_three_stage,
 )
 from tb_baselines.train import bc as tb_bc
+import eval_antisat
 from tools.gen_procedural_maps import generate_map_pool
 
 EXPECTED_HEX_DIGEST = "819166e7918117a1cbbd67dc042e7368a076a2dd45cea5122683983912d591e1"
@@ -184,7 +185,7 @@ def run_exp130(max_multiseat_pairs: int = 24, corridor_max_turns: int = 200) -> 
     decoded_existing = decode_replays_with_wasm(
         selected_paths,
         dist_dir=env_ctx["dist_dir"],
-        work_tmp_dir=RUNS_IDEA013 / "tmp",
+        work_tmp_dir=RUNS_IDEA013 / "tmp" / "exp130",
         batch_size=16,
     )
     predictors = build_default_predictors(_MAIN_ROOT)
@@ -241,7 +242,7 @@ def run_exp130(max_multiseat_pairs: int = 24, corridor_max_turns: int = 200) -> 
         corridor_specs,
         replays_dir=RUNS_IDEA013 / "replays" / "exp130_corridors",
         dist_dir=env_ctx["dist_dir"],
-        work_tmp_dir=RUNS_IDEA013 / "tmp",
+        work_tmp_dir=RUNS_IDEA013 / "tmp" / "exp130",
     )
 
     all_records = existing_records + corridor_records
@@ -754,7 +755,7 @@ def run_onnx_probe() -> dict[str, Any]:
             memory_flat_bytes=102400,
             memory_cell_bytes=1,
         )
-        # 验证 PyTorch (对齐 fp16 初始化精度) vs ORT 逐元素动作与记忆一致性
+        # 验证 PyTorch（保持与 fp16 导出精度一致）vs ORT 逐元素动作与记忆一致性
         so = ort.SessionOptions()
         so.intra_op_num_threads = 1
         so.inter_op_num_threads = 1
@@ -822,9 +823,9 @@ def _collect_traffic_dataset(
     import gzip
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    teacher = TrafficControlledTeacher(traffic_mode="adaptive_steam", hill_lead=8)
     maps_str = ",".join(maps_list)
     written = 0
+    teachers_by_key: dict[tuple[int, int], TrafficControlledTeacher] = {}
     remembered: dict[tuple[int, int], dict[str, Any]] = {}
     explored_by_seat: dict[tuple[int, int], np.ndarray] = {}
 
@@ -849,6 +850,10 @@ def _collect_traffic_dataset(
             for s in step.seats:
                 water, seen = known(s.obs)
                 key = (s.ep, s.seat)
+                teacher = teachers_by_key.get(key)
+                if teacher is None:
+                    teacher = TrafficControlledTeacher(traffic_mode="adaptive_steam", hill_lead=8)
+                    teachers_by_key[key] = teacher
                 explored_by_seat[key] = update_explored_from_obs(explored_by_seat.get(key), s.obs)
                 state = remembered.get(key)
                 moves = teacher.orders(s.obs, water, seen, state, explored=explored_by_seat[key])
@@ -862,6 +867,7 @@ def _collect_traffic_dataset(
             step = env.step(actions)
             for e in step.ended:
                 for seat in range(e.seat_count):
+                    teachers_by_key.pop((e.ep, seat), None)
                     remembered.pop((e.ep, seat), None)
                     explored_by_seat.pop((e.ep, seat), None)
     return {"rows": written, "path": str(out_path)}
@@ -991,61 +997,79 @@ def run_exp133(
         )
         seed_results.append(res)
 
-    # 留出盲测棋盘（ood_maps 中的 2p 棋盘）+ 未见强敌（exp101_cal）对照 exp100_cal
+    # 留出盲测棋盘（ood_maps 中的 2p 棋盘）+ 跨家族盲测强敌（严格与 exp100_cal/exp101_cal 家族隔离）
     ood_dir = resolve_asset_path("runs/eval_repro_audit/ood_maps")
     ood_2p_maps = sorted(p for p in ood_dir.glob("*-2p-*.json"))
     if smoke:
         ood_2p_maps = ood_2p_maps[:3]
-    blind_opp = MODELS_ROOT / "exp101_cal"
-    if not (blind_opp / "model.onnx").exists():
-        blind_opp = MODELS_ROOT / "exp085_fix"
+
+    train_boards = [json.loads(Path(p).read_text(encoding="utf-8")) for p in train_map_paths]
+    ood_boards = [json.loads(p.read_text(encoding="utf-8")) for p in ood_2p_maps]
+    holdout_disjoint_report = eval_antisat.verify_board_holdout_disjointness(
+        {"train": train_boards, "ood_blind": ood_boards}
+    )
+
+    candidate_blind_opps: list[tuple[str, Path]] = []
+    for opp_name in ("exp085_fix", "exp100_arb"):
+        opp_dir = MODELS_ROOT / opp_name
+        if (opp_dir / "model.onnx").exists():
+            candidate_blind_opps.append((opp_name, opp_dir))
+    if not candidate_blind_opps:
+        raise FileNotFoundError(f"未在 {MODELS_ROOT} 找到与 exp100_cal 家族隔离的盲测对手 (exp085_fix/exp100_arb)")
+    blind_opp_names = [name for name, _ in candidate_blind_opps]
+    opponent_isolation_report = eval_antisat.verify_opponent_family_isolation(
+        train_opponents=["exp100_cal"],
+        prescreen_opponents=["exp101_cal"],
+        blind_opponents=blind_opp_names,
+    )
 
     blind_eval_by_seed: list[dict[str, Any]] = []
     for s_res in seed_results:
         s = int(s_res["seed"])
         cand_dir = Path(s_res["model_dir"])
         specs: list[dict[str, Any]] = []
-        spec_meta: dict[str, tuple[str, str, int]] = {}
+        spec_meta: dict[str, tuple[str, str, str, int]] = {}
         for idx_m, mp in enumerate(ood_2p_maps):
             m_seed = 20269000 + idx_m * 10
-            for mdl_tag, m_dir in (("candidate", cand_dir), ("exp100_cal", MODELS_ROOT / "exp100_cal")):
-                for flip in (0, 1):
-                    c_cfg = {"label": mdl_tag, "kind": "onnx", "model_dir": str(m_dir)}
-                    o_cfg = {"label": blind_opp.name, "kind": "onnx", "model_dir": str(blind_opp)}
-                    seats = [c_cfg, o_cfg] if flip == 0 else [o_cfg, c_cfg]
-                    mid = f"exp133-s{s}-{mp.stem}-{mdl_tag}-f{flip}"
-                    specs.append({
-                        "match_id": mid,
-                        "map_id": mp.stem,
-                        "map_path": str(mp),
-                        "seed": m_seed,
-                        "max_turns": 100 if smoke else eval_max_turns,
-                        "seats": seats,
-                    })
-                    spec_meta[mid] = (mp.stem, mdl_tag, flip)
+            for opp_name, opp_dir in candidate_blind_opps:
+                for mdl_tag, m_dir in (("candidate", cand_dir), ("exp100_cal", MODELS_ROOT / "exp100_cal")):
+                    for flip in (0, 1):
+                        c_cfg = {"label": mdl_tag, "kind": "onnx", "model_dir": str(m_dir)}
+                        o_cfg = {"label": opp_name, "kind": "onnx", "model_dir": str(opp_dir)}
+                        seats = [c_cfg, o_cfg] if flip == 0 else [o_cfg, c_cfg]
+                        mid = f"exp133-s{s}-{mp.stem}-vs-{opp_name}-{mdl_tag}-f{flip}"
+                        specs.append({
+                            "match_id": mid,
+                            "map_id": mp.stem,
+                            "map_path": str(mp),
+                            "seed": m_seed,
+                            "max_turns": 100 if smoke else eval_max_turns,
+                            "seats": seats,
+                        })
+                        spec_meta[mid] = (mp.stem, opp_name, mdl_tag, flip)
 
         recs = run_env_matches_three_stage(
             specs,
             replays_dir=RUNS_IDEA013 / "replays" / f"exp133_s{s}",
             dist_dir=env_ctx["dist_dir"],
-            work_tmp_dir=RUNS_IDEA013 / "tmp",
+            work_tmp_dir=RUNS_IDEA013 / "tmp" / f"exp133_s{s}",
         )
-        per_map_cand: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        per_map_base: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        per_pair_cand: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        per_pair_base: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for rec in recs:
-            mid_map, mdl_tag, flip = spec_meta[rec["match_id"]]
+            mid_map, opp_name, mdl_tag, flip = spec_meta[rec["match_id"]]
             focal = rec["seats"][0 if flip == 0 else 1]
             if mdl_tag == "candidate":
-                per_map_cand[mid_map].append(focal)
+                per_pair_cand[(mid_map, opp_name)].append(focal)
             else:
-                per_map_base[mid_map].append(focal)
+                per_pair_base[(mid_map, opp_name)].append(focal)
 
         rank_diffs: list[float] = []
         massing_diffs: list[float] = []
         flux_diffs: list[float] = []
-        for mid_map in sorted(per_map_cand.keys()):
-            c_list = per_map_cand[mid_map]
-            b_list = per_map_base[mid_map]
+        for pair_key in sorted(per_pair_cand.keys()):
+            c_list = per_pair_cand[pair_key]
+            b_list = per_pair_base[pair_key]
             c_rk = float(np.mean([float(x["rank_pct"]) for x in c_list]))
             b_rk = float(np.mean([float(x["rank_pct"]) for x in b_list]))
             rank_diffs.append((c_rk - b_rk) * 100.0)
@@ -1061,18 +1085,21 @@ def run_exp133(
         blind_eval_by_seed.append({
             "seed": s,
             "model_dir": str(cand_dir),
+            "blind_opponents": blind_opp_names,
             "rank_pct_diff_pp_bootstrap": bootstrap_paired_ci(rank_diffs),
             "M58_massing_diff_pp_bootstrap": bootstrap_paired_ci(massing_diffs),
             "M44_flux_diff_bootstrap": bootstrap_paired_ci(flux_diffs),
-            "M36_exec_hold_rate_mean": _mean_or_missing([x["M36_exec_hold_rate"] for items in per_map_cand.values() for x in items]),
-            "M40_own_hill_hold_rate_mean": _mean_or_missing([x["M40_on_own_hill_hold_rate"] for items in per_map_cand.values() for x in items]),
-            "M35_friendly_collision_ants_total": sum(int(x["M35_friendly_collision_ants"]) for items in per_map_cand.values() for x in items),
+            "M36_exec_hold_rate_mean": _mean_or_missing([x["M36_exec_hold_rate"] for items in per_pair_cand.values() for x in items]),
+            "M40_own_hill_hold_rate_mean": _mean_or_missing([x["M40_on_own_hill_hold_rate"] for items in per_pair_cand.values() for x in items]),
+            "M35_friendly_collision_ants_total": sum(int(x["M35_friendly_collision_ants"]) for items in per_pair_cand.values() for x in items),
         })
 
     out_report = {
         "exp_id": "EXP-133",
         "smoke": smoke,
         "engine_digest": EXPECTED_DIGEST,
+        "holdout_disjoint_report": holdout_disjoint_report,
+        "opponent_isolation_report": opponent_isolation_report,
         "seeds": seeds,
         "seed_exports": seed_results,
         "blind_eval_by_seed": blind_eval_by_seed,

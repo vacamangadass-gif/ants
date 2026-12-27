@@ -397,3 +397,106 @@ def test_run_idea013_4090_path_resolution_and_bin_fallback():
     assert env_ctx["dist_dir"].exists()
     assert env_ctx["wasm"].exists()
     assert cli_mod.resolve_asset_path("dist/tb-ants.wasm") == env_ctx["wasm"]
+
+
+def test_per_seat_colliding_ant_ids_and_single_mouth_m47_missing():
+    rows, cols = 12, 12
+    water = np.zeros((rows, cols), dtype=bool)
+    water_rle = mask_to_rle(water)
+    frames = [
+        {
+            "turn": 0,
+            "size": [rows, cols],
+            "water": {"rle": water_rle},
+            "ants": [
+                [4, 4, 0, 0],
+                [8, 8, 1, 0],
+            ],
+            "food": [],
+            "hills": [[2, 2, 0], [10, 10, 1]],
+            "discovered": [[], []],
+        },
+        {
+            "turn": 1,
+            "size": [rows, cols],
+            "water": {"rle": water_rle},
+            "ants": [
+                [4, 5, 0, 0],
+                [8, 8, 1, 0],
+            ],
+            "food": [],
+            "hills": [[2, 2, 0], [10, 10, 1]],
+            "discovered": [[], []],
+            "deaths": [],
+            "razed": [],
+        },
+        {
+            "turn": 2,
+            "size": [rows, cols],
+            "water": {"rle": water_rle},
+            "ants": [
+                [4, 4, 0, 0],
+                [8, 8, 1, 0],
+            ],
+            "food": [],
+            "hills": [[2, 2, 0], [10, 10, 1]],
+            "discovered": [[], []],
+            "deaths": [],
+            "razed": [],
+        },
+    ]
+    replay = {
+        "match_id": "colliding-id-test",
+        "map_id": "mediumasm-corridor-2p-1h",
+        "seats": [{"seat": 0, "label": "s0"}, {"seat": 1, "label": "s1"}],
+        "deltas": [{"t": 0, "a": ["E", "E"]}, {"t": 1, "a": ["W", "E"]}],
+        "ranks": [1, 1],
+        "scores": [1, 1],
+        "reason": "turn_limit",
+    }
+    single_mouth_meta = {
+        "map_id": "mediumasm-corridor-2p-1h",
+        "main_cells": [(4, 5)],
+        "bypass_cells": [],
+    }
+    res = analyze_replay_three_stage(replay, frames, predictors_by_label={}, bypass_metadata=single_mouth_meta)
+    s0, s1 = res["seats"][0], res["seats"][1]
+    assert s0["M36_engine_blocked_rate"] == 0.0
+    assert s1["M36_engine_blocked_rate"] == 1.0
+    assert s0["M64_osc2_rate"] == 1.0 and s0["M65_idle3_rate"] == 0.0
+    assert s1["M64_osc2_rate"] == 0.0 and s1["M65_idle3_rate"] == 1.0
+    assert s0["M47_bypass_diversion_ratio"] == MISSING_VALUE
+    assert s1["M47_bypass_diversion_ratio"] == MISSING_VALUE
+
+
+def test_collect_traffic_dataset_teacher_isolation_and_stage2_holdout_disjointness(tmp_path: Path):
+    import eval_antisat
+    import tools.run_idea013 as cli_mod
+
+    env_ctx = cli_mod.ensure_runtime_env()
+    os.environ["TINYBRAINS_REGISTRY"] = str(env_ctx["registry"])
+    proc_dir = _asset("data/proc_maps_60")
+    proc_manifest = json.loads((proc_dir / "manifest.json").read_text(encoding="utf-8"))
+    train_maps = [str(Path(m["path"]).resolve()) for m in proc_manifest["maps"][:4]]
+    out_gz = tmp_path / "isolated_rollout.jsonl.gz"
+    res = cli_mod._collect_traffic_dataset(
+        out_path=out_gz,
+        seat_turns=40,
+        maps_list=train_maps,
+        seed=20261377,
+        max_turns=15,
+    )
+    assert res["rows"] >= 40
+    assert out_gz.exists()
+
+    ood_dir = _asset("runs/eval_repro_audit/ood_maps")
+    train_boards = [json.loads(Path(p).read_text(encoding="utf-8")) for p in train_maps]
+    ood_boards = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(ood_dir.glob("*-2p-*.json"))[:4]]
+    disjoint = eval_antisat.verify_board_holdout_disjointness({"train": train_boards, "ood_blind": ood_boards})
+    assert disjoint["disjoint_iso_verified"] is True
+    iso = eval_antisat.verify_opponent_family_isolation(
+        train_opponents=["exp100_cal"],
+        prescreen_opponents=["exp101_cal"],
+        blind_opponents=["exp085_fix", "exp100_arb"],
+    )
+    assert iso["isolated"] is True

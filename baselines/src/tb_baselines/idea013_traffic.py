@@ -535,7 +535,7 @@ def analyze_replay_three_stage(
     delta_by_t = {int(d.get("t", idx)): d for idx, d in enumerate(deltas) if d and "a" in d}
 
     known_by_seat = [np.zeros((rows, cols), dtype=bool) for _ in range(players)]
-    pos_hist: dict[int, list[tuple[int, int]]] = {}
+    pos_hist: dict[tuple[int, int], list[tuple[int, int]]] = {}
     seat_preds: dict[int, IntentPredictor | None] = {}
     for st in raw_seats:
         s_idx = st["seat"]
@@ -616,12 +616,12 @@ def analyze_replay_three_stage(
             for dr, dc in f_cur.get("discovered", [[] for _ in range(players)])[s_idx]:
                 known_by_seat[s_idx][int(dr), int(dc)] = True
 
-        # 统计 osc2 / idle3 轨迹
+        # 统计 osc2 / idle3 轨迹（按 (owner, aid) 键控，防止跨席位 ant.id 碰撞）
         for a in f_cur.get("ants", []):
             r, c, owner, aid = int(a[0]), int(a[1]), int(a[2]), int(a[3])
             if owner not in seat_acc:
                 continue
-            hist = pos_hist.setdefault(aid, [])
+            hist = pos_hist.setdefault((owner, aid), [])
             hist.append((r, c))
             if len(hist) > 3:
                 hist.pop(0)
@@ -689,13 +689,13 @@ def analyze_replay_three_stage(
         if delta is None:
             continue
 
-        next_pos_by_id: dict[int, tuple[int, int]] = {
-            int(a[3]): (int(a[0]), int(a[1])) for a in f_next.get("ants", [])
+        next_pos_by_id: dict[tuple[int, int], tuple[int, int]] = {
+            (int(a[2]), int(a[3])): (int(a[0]), int(a[1])) for a in f_next.get("ants", [])
         }
-        death_by_id: dict[int, bool] = {}
+        death_by_id: dict[tuple[int, int], bool] = {}
         for d in f_next.get("deaths", []):
             ant_d = d["ant"]
-            death_by_id[int(ant_d[3])] = not bool(d.get("by"))
+            death_by_id[(int(ant_d[2]), int(ant_d[3]))] = not bool(d.get("by"))
 
         own_hills_by_seat: dict[int, set[tuple[int, int]]] = {s: set() for s in seat_acc}
         enemy_hills_by_seat: dict[int, list[tuple[int, int]]] = {s: [] for s in seat_acc}
@@ -740,8 +740,9 @@ def analyze_replay_three_stage(
                 acc["density_bins"]["all"][b_lbl]["cell_turns"] += 1
 
             # 逐蚂蚁统计三阶流向与密度-通量状态
-            main_zone = set(tuple(p) for p in bypass_metadata.get("main_cells", ())) if bypass_metadata else set()
-            alt_zone = set(tuple(p) for p in bypass_metadata.get("bypass_cells", ())) if bypass_metadata else set()
+            has_bypass_corridor = bool(bypass_metadata and len(bypass_metadata.get("bypass_cells", ())) > 0)
+            main_zone = set(tuple(p) for p in bypass_metadata.get("main_cells", ())) if has_bypass_corridor else set()
+            alt_zone = set(tuple(p) for p in bypass_metadata.get("bypass_cells", ())) if has_bypass_corridor else set()
 
             for i, (ar_raw, ac_raw) in enumerate(mine):
                 ar, ac = int(ar_raw), int(ac_raw)
@@ -758,14 +759,14 @@ def analyze_replay_three_stage(
                 else:
                     acc["exec_move_orders"] += 1
 
-                p_next = next_pos_by_id.get(aid)
+                p_next = next_pos_by_id.get((s_idx, aid))
                 moved_ok = (p_next is not None) and (p_next != (ar, ac))
                 engine_blocked = (e_act != HOLD) and (p_next is not None) and (p_next == (ar, ac))
                 if engine_blocked:
                     acc["engine_blocked_orders"] += 1
-                died_collision = bool(death_by_id.get(aid, False))
+                died_collision = bool(death_by_id.get((s_idx, aid), False))
 
-                if bypass_metadata and p_next is not None and p_next != (ar, ac):
+                if has_bypass_corridor and p_next is not None and p_next != (ar, ac):
                     if (ar, ac) not in main_zone and p_next in main_zone:
                         acc["bypass_main_entries"] += 1
                     if (ar, ac) not in alt_zone and p_next in alt_zone:
@@ -908,9 +909,10 @@ def analyze_replay_three_stage(
                 narrow_bins[lbl] = MISSING_VALUE
 
         bypass_tot = acc["bypass_main_entries"] + acc["bypass_alt_entries"]
+        has_bypass_cells = bool(bypass_metadata and len(bypass_metadata.get("bypass_cells", ())) > 0)
         m47_diversion = (
             round(float(acc["bypass_alt_entries"]) / float(bypass_tot), 6)
-            if bypass_metadata and bypass_tot > 0
+            if has_bypass_cells and bypass_tot > 0
             else MISSING_VALUE
         )
 
