@@ -438,3 +438,4 @@ def test_collect_aux_with_stateful_onnx_opponents_and_memory_isolation(tmp_path:
     assert aux_with_opp.exists()
     assert audit["overall"]["rows"] >= 30
     assert audit["episode_split_audit"]["zero_train_val_leakage"] is True
+    assert run_idea019._DEFAULT_ANTS_ROOT.exists()

@@ -56,9 +56,17 @@ from tb_baselines.idea019_auxworld import (
     write_aux_jsonl_gz,
 )
 
-DEFAULT_LOCK_PATH = Path("/home/host/project/ants/runs/cluster_locks/local_gpu.lock")
-DEFAULT_IDEA019_RUNS = Path("/home/host/project/ants/runs/idea019")
-DEFAULT_MODELS_ROOT = Path("/home/host/project/ants/models")
+_DEFAULT_ANTS_ROOT = Path("/home/host/project/ants") if Path("/home/host/project/ants").exists() else _REPO_ROOT
+DEFAULT_LOCK_PATH = _DEFAULT_ANTS_ROOT / "runs" / "cluster_locks" / "local_gpu.lock"
+DEFAULT_IDEA019_RUNS = _DEFAULT_ANTS_ROOT / "runs" / "idea019"
+DEFAULT_MODELS_ROOT = _DEFAULT_ANTS_ROOT / "models"
+
+
+def _ensure_tinybrains_env() -> None:
+    if not os.environ.get("TINYBRAINS") and shutil.which("tinybrains") is None:
+        local_bin = _REPO_ROOT / "bin" / "tinybrains"
+        if local_bin.exists():
+            os.environ["TINYBRAINS"] = str(local_bin.resolve())
 
 
 def _resolve_registry() -> Path:
@@ -604,7 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p190 = sub.add_parser("exp190", help="EXP-190/T04 回放辅助标签提取与零泄漏平衡性审计")
-    p190.add_argument("--replays-dir", nargs="+", default=["/home/host/project/ants/runs/exp101/live76_cal_vs_100arb_replays"])
+    p190.add_argument("--replays-dir", nargs="+", default=[str(_DEFAULT_ANTS_ROOT / "runs" / "exp101" / "live76_cal_vs_100arb_replays")])
     p190.add_argument("--max-replays", type=int, default=0)
     p190.add_argument("--min-players", type=int, default=4)
     p190.add_argument("--holdout", type=float, default=0.2)
@@ -614,7 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     p190.add_argument("--out", type=Path, default=DEFAULT_IDEA019_RUNS / "exp190_audit.json")
 
     p192 = sub.add_parser("exp192", help="EXP-192 辅助头干净剥离导出与 M74/M75 三端一致校验")
-    p192.add_argument("--weights", type=Path, default=Path("/home/host/project/ants/runs/exp100/k4/best.pt"))
+    p192.add_argument("--weights", type=Path, default=_DEFAULT_ANTS_ROOT / "runs" / "exp100" / "k4" / "best.pt")
     p192.add_argument("--baseline-model", type=Path, default=DEFAULT_MODELS_ROOT / "exp100_cal")
     p192.add_argument("--reference-obs", type=Path, default=None)
     p192.add_argument("--out-model", type=Path, default=DEFAULT_MODELS_ROOT / "idea019_92")
@@ -626,8 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
     p192.add_argument("--stay-logit-bias", type=float, default=-0.75)
 
     pcol = sub.add_parser("collect-aux", help="采集带 T04 辅助标签的 Stage 2 训练数据集")
-    pcol.add_argument("--maps-dir", type=Path, default=Path("/home/host/project/ants/data/proc_maps_60"))
-    pcol.add_argument("--exclude-maps-dir", type=Path, default=Path("/home/host/project/ants/runs/eval_repro_audit/live_season_maps"))
+    pcol.add_argument("--maps-dir", type=Path, default=_DEFAULT_ANTS_ROOT / "data" / "proc_maps_60")
+    pcol.add_argument("--exclude-maps-dir", type=Path, default=_DEFAULT_ANTS_ROOT / "runs" / "eval_repro_audit" / "live_season_maps")
     pcol.add_argument("--opponents", nargs="*", default=[str(DEFAULT_MODELS_ROOT / "exp100_cal"), str(DEFAULT_MODELS_ROOT / "exp085_fix"), str(DEFAULT_MODELS_ROOT / "exp033")])
     pcol.add_argument("--target-rows", type=int, default=50_000)
     pcol.add_argument("--waves", type=int, default=1)
@@ -684,6 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> Any:
+    _ensure_tinybrains_env()
     args = build_parser().parse_args(argv)
     if args.cmd == "exp190":
         return cmd_exp190(args)
