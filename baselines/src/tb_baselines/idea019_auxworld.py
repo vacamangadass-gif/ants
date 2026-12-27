@@ -1266,6 +1266,65 @@ def load_aux_rows(path: Path, spec: dict[str, Any] | None = None) -> AuxRows:
     return rows
 
 
+class StatefulONNXOpponent:
+    # 针对 0/2/6 通道记忆 ONNX 对手的多席位、多对局隔离状态驱动器
+    def __init__(self, model_dir: Path | str, name: str | None = None):
+        mdir = Path(model_dir)
+        onnx_path = mdir / "model.onnx" if mdir.is_dir() else mdir
+        if not onnx_path.exists():
+            raise FileNotFoundError(f"未找到对手 ONNX 模型文件: {onnx_path}")
+        self.name = name or (mdir.name if mdir.is_dir() else onnx_path.stem)
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 1
+        sess_opts.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        inputs_by_name = {inp.name: inp for inp in self.session.get_inputs()}
+        self.output_names = [out.name for out in self.session.get_outputs()]
+        self.uses_memory = "memory_in" in inputs_by_name
+        self.has_memory_output = "memory" in self.output_names
+        if self.uses_memory:
+            mem_shape = inputs_by_name["memory_in"].shape
+            self.mem_channels = int(mem_shape[1])
+        else:
+            self.mem_channels = 0
+
+    def init_memory(self, rows: int, cols: int) -> np.ndarray | None:
+        if not self.uses_memory:
+            return None
+        return np.zeros((1, self.mem_channels, rows, cols), dtype=np.int8)
+
+    def act(
+        self,
+        obs: dict[str, Any],
+        memory_in: np.ndarray | None = None,
+    ) -> tuple[str, np.ndarray | None]:
+        rows, cols = int(obs["size"][0]), int(obs["size"][1])
+        mine = obs.get("mine", [])
+        feed: dict[str, np.ndarray] = {"board": planes.encode(obs)}
+        if self.uses_memory:
+            if memory_in is None or tuple(memory_in.shape) != (1, self.mem_channels, rows, cols):
+                mem_arr = self.init_memory(rows, cols)
+            else:
+                mem_arr = memory_in
+            assert mem_arr is not None
+            feed["memory_in"] = mem_arr
+        outputs = dict(zip(self.output_names, self.session.run(self.output_names, feed)))
+        next_mem = outputs.get("memory") if self.has_memory_output else None
+        if not mine:
+            return "", next_mem
+        policy = outputs["policy"]
+        rr = np.array([r for r, c in mine], dtype=np.int64)
+        cc = np.array([c for r, c in mine], dtype=np.int64)
+        ant_logits = policy[0][:, rr, cc].T
+        seat_moves = ant_logits.argmax(axis=-1)
+        order_str = "".join(planes.MOVES[int(a)] for a in seat_moves)
+        return order_str, next_mem
+
+
 def collect_aux_dataset_from_env(
     out_path: Path,
     map_paths: list[Path],
@@ -1280,7 +1339,7 @@ def collect_aux_dataset_from_env(
     opponent_model_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
     # 严禁将留出盲测棋盘或 live_season_maps 混入训练数据采集
-    from .dagger import InformationAlignmentGate, ONNXOpponentDriver, build_teacher_by_name
+    from .dagger import InformationAlignmentGate, build_teacher_by_name
     from .env import Env
 
     excluded = set(exclude_map_ids or ())
@@ -1296,11 +1355,13 @@ def collect_aux_dataset_from_env(
     if not usable_paths:
         raise ValueError("过滤留出棋盘后无可用训练棋盘")
 
+    rng = random.Random(int(seed))
+    rng.shuffle(usable_paths)
+
     teacher = build_teacher_by_name("tactical_v2", hill_lead=hill_lead)
     gate = InformationAlignmentGate(teacher, hill_lead=hill_lead)
-    opp_drivers = [ONNXOpponentDriver(Path(d), name=Path(d).name) for d in (opponent_model_dirs or ())]
+    opp_drivers = [StatefulONNXOpponent(Path(d), name=Path(d).name) for d in (opponent_model_dirs or ())]
 
-    rng = random.Random(int(seed))
     collected_records: list[dict[str, Any]] = []
     ep_stats_list: list[dict[str, Any]] = []
     next_ep_id = 0
@@ -1311,10 +1372,12 @@ def collect_aux_dataset_from_env(
         round_idx += 1
         pick_map = usable_paths[(round_idx - 1) % len(usable_paths)]
         map_doc = map_by_id[str(json.loads(pick_map.read_text(encoding="utf-8")).get("id") or pick_map.stem)]
+        p_cnt = int(map_doc.get("players", 2))
         deltas_by_ep: dict[int, list[dict[str, Any]]] = defaultdict(list)
         started_from_zero: set[int] = set()
         focal_seat_by_ep: dict[int, int] = {}
-        seat_opp_by_ep: dict[tuple[int, int], Any] = {}
+        seat_opp_by_ep: dict[tuple[int, int], StatefulONNXOpponent] = {}
+        opp_mem_by_seat: dict[tuple[int, int], np.ndarray | None] = {}
         mem_by_seat: dict[tuple[int, int], dict[str, Any] | None] = {}
         exp_by_seat: dict[tuple[int, int], np.ndarray | None] = {}
         teacher_actions: dict[tuple[int, int, int], str] = {}
@@ -1336,42 +1399,48 @@ def collect_aux_dataset_from_env(
                     if s.turn == 0:
                         started_from_zero.add(s.ep)
                     if s.ep not in focal_seat_by_ep:
-                        p_cnt = int(map_doc.get("players", 2))
                         focal_seat_by_ep[s.ep] = rng.randrange(p_cnt)
                         for other_s in range(p_cnt):
                             if other_s != focal_seat_by_ep[s.ep] and opp_drivers:
-                                seat_opp_by_ep[(s.ep, other_s)] = rng.choice(opp_drivers)
+                                opp = rng.choice(opp_drivers)
+                                seat_opp_by_ep[(s.ep, other_s)] = opp
+                                opp_mem_by_seat[(s.ep, other_s)] = None
                     key = (s.ep, s.seat)
                     obs = s.obs
-                    rows_h, cols_w = int(obs["size"][0]), int(obs["size"][1])
-                    vis_mask = planes.Board(rows_h, cols_w).rle(obs["vis"]["rle"]).astype(bool)
-                    prev_exp = exp_by_seat.get(key)
-                    cur_exp = vis_mask if prev_exp is None else (prev_exp | vis_mask)
-                    exp_by_seat[key] = cur_exp
-                    cur_mem = mem_by_seat.get(key)
 
                     if s.seat == focal_seat_by_ep[s.ep] or key not in seat_opp_by_ep:
+                        rows_h, cols_w = int(obs["size"][0]), int(obs["size"][1])
+                        vis_mask = planes.Board(rows_h, cols_w).rle(obs["vis"]["rle"]).astype(bool)
+                        prev_exp = exp_by_seat.get(key)
+                        cur_exp = vis_mask if prev_exp is None else (prev_exp | vis_mask)
+                        exp_by_seat[key] = cur_exp
+                        cur_mem = mem_by_seat.get(key)
                         _, order_str = gate.label(obs, cur_mem, explored=cur_exp)
                         teacher_actions[(s.ep, s.seat, s.turn)] = order_str
+                        mem_by_seat[key] = planes.remember(cur_mem, obs, mode="where")
                     else:
                         drv = seat_opp_by_ep[key]
-                        order_str, _ = drv.act(obs, cur_mem, explored=cur_exp)
-                        _, t_order = gate.label(obs, cur_mem, explored=cur_exp)
-                        teacher_actions[(s.ep, s.seat, s.turn)] = t_order
+                        order_str, next_opp_mem = drv.act(obs, opp_mem_by_seat.get(key))
+                        opp_mem_by_seat[key] = next_opp_mem
 
-                    mem_by_seat[key] = planes.remember(cur_mem, obs, mode="where")
                     actions.append(order_str)
                     turn_cmds[s.ep][s.seat] = order_str
 
                 for ep_k, seat_cmds in turn_cmds.items():
-                    p_cnt = int(map_doc.get("players", 2))
                     t_cur = len(deltas_by_ep[ep_k])
                     deltas_by_ep[ep_k].append({"t": t_cur, "a": [seat_cmds.get(i, "") for i in range(p_cnt)]})
 
                 step = env.step(actions)
                 for e in step.ended:
                     ended_in_wave += 1
-                    if e.ep not in started_from_zero:
+                    f_seat = focal_seat_by_ep.pop(e.ep, None)
+                    ep_deltas = deltas_by_ep.pop(e.ep, [])
+                    for seat_i in range(p_cnt):
+                        seat_opp_by_ep.pop((e.ep, seat_i), None)
+                        opp_mem_by_seat.pop((e.ep, seat_i), None)
+                        mem_by_seat.pop((e.ep, seat_i), None)
+                        exp_by_seat.pop((e.ep, seat_i), None)
+                    if e.ep not in started_from_zero or f_seat is None:
                         continue
                     replay_doc = {
                         "seed": int(e.seed),
@@ -1382,22 +1451,23 @@ def collect_aux_dataset_from_env(
                         "reason": str(e.reason),
                         "engine_ranks": list(e.ranks),
                         "scores": list(e.scores),
-                        "deltas": deltas_by_ep[e.ep],
+                        "deltas": ep_deltas,
                     }
                     frames = decode_single_replay_dict(replay_doc, dist_dir=dist_dir)
                     recs, st = extract_episode_aux_records(
                         replay_doc,
                         frames,
                         ep_id=next_ep_id,
-                        seats_filter={focal_seat_by_ep[e.ep]},
+                        seats_filter={f_seat},
                         include_observations=True,
                         memory_mode="where",
                     )
                     for rec in recs:
                         t_turn = int(rec["k"][2])
                         t_seat = int(rec["k"][1])
-                        if (e.ep, t_seat, t_turn) in teacher_actions:
-                            rec["a"] = teacher_actions[(e.ep, t_seat, t_turn)]
+                        t_act = teacher_actions.pop((e.ep, t_seat, t_turn), None)
+                        if t_act is not None:
+                            rec["a"] = t_act
                     collected_records.extend(recs)
                     ep_stats_list.append(st)
                     next_ep_id += 1

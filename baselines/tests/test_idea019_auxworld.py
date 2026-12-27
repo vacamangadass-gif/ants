@@ -27,6 +27,7 @@ from tb_baselines.idea019_auxworld import (
     EXP100_CAL_PARAMS,
     EXPECTED_ENGINE_DIGEST,
     AuxWorldModelWrapper,
+    StatefulONNXOpponent,
     analyze_combat_and_siege_metrics,
     audit_auxiliary_dataset,
     bootstrap_paired_ci,
@@ -374,3 +375,66 @@ def test_stage2_cli_matched_steps_and_exp193_blind_eval_smoke(tmp_path: Path) ->
     assert len(ci_res["ci95_pp"]) == 2
     hb_res = holm_bonferroni({"a": 0.01, "b": 0.04})
     assert hb_res["a"]["adjusted_p"] <= hb_res["b"]["adjusted_p"]
+
+
+def test_collect_aux_with_stateful_onnx_opponents_and_memory_isolation(tmp_path: Path) -> None:
+    exp100_cal = _resolve_main_asset("models/exp100_cal")
+    exp085_fix = _resolve_main_asset("models/exp085_fix")
+
+    # 1. 验证单个 StatefulONNXOpponent 实例在不同 (ep, seat) 间显式维护各自独立的 6 通道 int8 记忆
+    opp_wf = StatefulONNXOpponent(exp100_cal)
+    assert opp_wf.uses_memory is True
+    assert opp_wf.mem_channels == 6
+    obs_a = {
+        "size": [24, 24],
+        "mine": [[4, 4]],
+        "ids": [0],
+        "foes": [],
+        "food": [[4, 5]],
+        "hills": [[4, 4, 0], [10, 10, 1]],
+        "water": {"rle": [0, 24 * 24]},
+        "vis": {"rle": [1, 24 * 24]},
+    }
+    obs_b = {
+        "size": [24, 24],
+        "mine": [[12, 12]],
+        "ids": [0],
+        "foes": [],
+        "food": [],
+        "hills": [[12, 12, 0]],
+        "water": {"rle": [0, 24 * 24]},
+        "vis": {"rle": [1, 24 * 24]},
+    }
+    _, mem_a = opp_wf.act(obs_a, None)
+    _, mem_b = opp_wf.act(obs_b, None)
+    assert mem_a is not None and mem_b is not None
+    assert mem_a.shape == (1, 6, 24, 24) and mem_a.dtype == np.int8
+    assert int(mem_a[0, 1, 10, 10]) == 1 and int(mem_b[0, 1, 10, 10]) == 0
+
+    opp_w2 = StatefulONNXOpponent(exp085_fix)
+    assert opp_w2.uses_memory is True
+    assert opp_w2.mem_channels == 2
+    _, mem2_a = opp_w2.act(obs_a, None)
+    assert mem2_a is not None and mem2_a.shape == (1, 2, 24, 24)
+
+    # 2. 端到端运行 collect-aux 携带 6 通道 exp100_cal 与 2 通道 exp085_fix 对手
+    maps_dir = tmp_path / "maps_multi"
+    maps_dir.mkdir(parents=True, exist_ok=True)
+    for m_rel in ("maps/basic-tiny-2p.json", "maps/basic-small-3p.json"):
+        src = _resolve_main_asset(m_rel)
+        (maps_dir / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    aux_with_opp = tmp_path / "aux_with_opps.jsonl.gz"
+    audit = run_idea019.main([
+        "collect-aux",
+        "--maps-dir", str(maps_dir),
+        "--opponents", str(exp100_cal), str(exp085_fix),
+        "--target-rows", "30",
+        "--waves", "1",
+        "--matches-per-wave", "2",
+        "--max-turns", "25",
+        "--out", str(aux_with_opp),
+    ])
+    assert aux_with_opp.exists()
+    assert audit["overall"]["rows"] >= 30
+    assert audit["episode_split_audit"]["zero_train_val_leakage"] is True
