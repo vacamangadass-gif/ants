@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -65,6 +67,25 @@ def _resolve_cli_binary() -> str:
 
 CLI = _resolve_cli_binary()
 MODELS_OUT_ROOT = MAIN_REPO_ROOT / "models"
+LOCAL_GPU_LOCK_PATH = MAIN_REPO_ROOT / "runs" / "cluster_locks" / "local_gpu.lock"
+
+
+@contextmanager
+def _shared_gpu_lock(use_flock: bool = True, lock_path: Path = LOCAL_GPU_LOCK_PATH):
+    """持有集群共享 GPU 锁并启用 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True。"""
+    cur_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").strip()
+    if "expandable_segments:True" not in cur_conf:
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = f"{cur_conf},expandable_segments:True" if cur_conf else "expandable_segments:True"
+    if not use_flock:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
 def _write_json(path: Path, payload: dict[str, Any] | list[Any]) -> None:
@@ -260,7 +281,8 @@ def run_tinybrains_matches_and_decode(
             f_now = frames[t_idx]
             f_nxt = frames[t_idx + 1]
             d_act = deltas[t_idx].get("a", [])
-            nxt_pos = {int(a[3]): (int(a[0]), int(a[1])) for a in f_nxt.get("ants", [])}
+            # 注意 ant.id 仅在单座位内唯一（engine/src/state.rs），必须按 (owner, ant_id) 建立映射
+            nxt_pos = {(int(a[2]), int(a[3])): (int(a[0]), int(a[1])) for a in f_nxt.get("ants", [])}
             cols_w = int(replay["map"]["cols"])
             own_hills_t = [set() for _ in range(n_seats)]
             for h in f_now.get("hills", []):
@@ -284,7 +306,7 @@ def run_tinybrains_matches_and_decode(
                             own_hill_holds[s_idx] += 1
                     else:
                         post_moves[s_idx] += 1
-                        if nxt_pos.get(int(a[3])) == (int(a[0]), int(a[1])):
+                        if nxt_pos.get((s_idx, int(a[3]))) == (int(a[0]), int(a[1])):
                             post_blocked[s_idx] += 1
 
         rank_denom = max(n_seats - 1, 1)
@@ -470,6 +492,81 @@ def run_exp121(exp120_audit: dict[str, Any] | None = None) -> dict[str, Any]:
     return report
 
 
+def _build_exp122_ood_rows(cand_dir: Path, exp100_cal_dir: Path) -> list[dict[str, Any]]:
+    ood_dir = resolve_repo_asset("runs/eval_repro_audit/ood_maps")
+    ood_maps = [m for m in _load_maps_from_dir(ood_dir) if m[2] in (2, 4, 6)]
+    opp_pool = ["exp100_arb", "exp085_fix", "exp083", "micro-bc"]
+    opp_specs = {nm: resolve_model_dir(nm) for nm in opp_pool}
+    paired_rows: list[dict[str, Any]] = []
+    for idx_m, (mid, mpath, sc) in enumerate(ood_maps):
+        match_seed = 20262200 + idx_m * 10
+        for t_idx in range(2):
+            seed_t = match_seed + t_idx
+            if sc == 2:
+                opp_nm = opp_pool[(idx_m + t_idx) % len(opp_pool)]
+                opp_d = opp_specs[opp_nm]
+                focal_seat = (idx_m + t_idx) % 2
+                for lbl, mdir in (("exp100_cal", exp100_cal_dir), ("idea012_exp122_margin", cand_dir)):
+                    seats = [
+                        {"seat": 0, "label": lbl, "weights": str(mdir / "model.onnx"), "manifest": str(mdir / "manifest.json")},
+                        {"seat": 1, "label": opp_nm, "weights": str(opp_d / "model.onnx"), "manifest": str(opp_d / "manifest.json")},
+                    ]
+                    if focal_seat == 1:
+                        seats = [
+                            {"seat": 0, "label": opp_nm, "weights": str(opp_d / "model.onnx"), "manifest": str(opp_d / "manifest.json")},
+                            {"seat": 1, "label": lbl, "weights": str(mdir / "model.onnx"), "manifest": str(mdir / "manifest.json")},
+                        ]
+                    paired_rows.append({
+                        "id": f"ood-{mid}-t{t_idx}-{lbl}",
+                        "map_id": mid,
+                        "seed": seed_t,
+                        "map": str(mpath),
+                        "seat_count": sc,
+                        "seats": seats,
+                    })
+            else:
+                bg = [opp_pool[(idx_m + t_idx + k) % len(opp_pool)] for k in range(sc - 1)]
+                focal_seat = (idx_m + t_idx) % sc
+                for lbl, mdir in (("exp100_cal", exp100_cal_dir), ("idea012_exp122_margin", cand_dir)):
+                    lineup = list(bg)
+                    lineup.insert(focal_seat, lbl)
+                    seats = []
+                    for s_i, nm in enumerate(lineup):
+                        d_p = mdir if nm == lbl else opp_specs[nm]
+                        seats.append({
+                            "seat": s_i,
+                            "label": nm,
+                            "weights": str(d_p / "model.onnx"),
+                            "manifest": str(d_p / "manifest.json"),
+                        })
+                    paired_rows.append({
+                        "id": f"ood-{mid}-t{t_idx}-{lbl}",
+                        "map_id": mid,
+                        "seed": seed_t,
+                        "map": str(mpath),
+                        "seat_count": sc,
+                        "seats": seats,
+                    })
+    return paired_rows
+
+
+def _summarize_exp122_ood_records(paired_records: list[dict[str, Any]]) -> dict[str, Any]:
+    cand_ood = [next(s for s in r["seats"] if s["label"] == "idea012_exp122_margin") for r in paired_records if any(s["label"] == "idea012_exp122_margin" for s in r["seats"])]
+    base_ood = [next(s for s in r["seats"] if s["label"] == "exp100_cal") for r in paired_records if any(s["label"] == "exp100_cal" for s in r["seats"])]
+    ood_by_key_c = {(r["map_id"], r["seed"]): next(s for s in r["seats"] if s["label"] == "idea012_exp122_margin") for r in paired_records if any(s["label"] == "idea012_exp122_margin" for s in r["seats"])}
+    ood_by_key_b = {(r["map_id"], r["seed"]): next(s for s in r["seats"] if s["label"] == "exp100_cal") for r in paired_records if any(s["label"] == "exp100_cal" for s in r["seats"])}
+    ood_deltas: dict[str, list[float]] = {}
+    for (mid, seed_k), cs in ood_by_key_c.items():
+        bs = ood_by_key_b[(mid, seed_k)]
+        ood_deltas.setdefault(mid, []).append((float(cs["rank_pct"]) - float(bs["rank_pct"])) * 100.0)
+    return {
+        "matches_per_model": len(cand_ood),
+        "candidate": summarize_wasm_seat_metrics(cand_ood),
+        "baseline": summarize_wasm_seat_metrics(base_ood),
+        "bootstrap_ci": map_clustered_bootstrap_ci(ood_deltas, n_boot=10_000, seed=20261227),
+    }
+
+
 def run_exp122(
     bridge: WasmBridge,
     exp120_audit: dict[str, Any],
@@ -542,62 +639,7 @@ def run_exp122(
     )
     h2h_summary = _summarize_tinybrains_h2h(h2h_records, "idea012_exp122_margin", "exp100_cal")
 
-    # 配对非内战多席位评估：在 ood_maps（2p/4p/6p）上对比 exp100_cal 与 idea012_exp122_margin
-    ood_dir = resolve_repo_asset("runs/eval_repro_audit/ood_maps")
-    ood_maps = [m for m in _load_maps_from_dir(ood_dir) if m[2] in (2, 4, 6)]
-    opp_pool = ["exp100_arb", "exp085_fix", "exp083", "micro-bc"]
-    opp_specs = {nm: resolve_model_dir(nm) for nm in opp_pool}
-    paired_rows: list[dict[str, Any]] = []
-    for idx_m, (mid, mpath, sc) in enumerate(ood_maps):
-        match_seed = 20262200 + idx_m * 10
-        for t_idx in range(2):
-            seed_t = match_seed + t_idx
-            if sc == 2:
-                opp_nm = opp_pool[(idx_m + t_idx) % len(opp_pool)]
-                opp_d = opp_specs[opp_nm]
-                focal_seat = (idx_m + t_idx) % 2
-                for lbl, mdir in (("exp100_cal", exp100_cal_dir), ("idea012_exp122_margin", cand_dir)):
-                    seats = [
-                        {"seat": 0, "label": lbl, "weights": str(mdir / "model.onnx"), "manifest": str(mdir / "manifest.json")},
-                        {"seat": 1, "label": opp_nm, "weights": str(opp_d / "model.onnx"), "manifest": str(opp_d / "manifest.json")},
-                    ]
-                    if focal_seat == 1:
-                        seats = [
-                            {"seat": 0, "label": opp_nm, "weights": str(opp_d / "model.onnx"), "manifest": str(opp_d / "manifest.json")},
-                            {"seat": 1, "label": lbl, "weights": str(mdir / "model.onnx"), "manifest": str(mdir / "manifest.json")},
-                        ]
-                    paired_rows.append({
-                        "id": f"ood-{mid}-t{t_idx}-{lbl}",
-                        "map_id": mid,
-                        "seed": seed_t,
-                        "map": str(mpath),
-                        "seat_count": sc,
-                        "seats": seats,
-                    })
-            else:
-                bg = [opp_pool[(idx_m + t_idx + k) % len(opp_pool)] for k in range(sc - 1)]
-                focal_seat = (idx_m + t_idx) % sc
-                for lbl, mdir in (("exp100_cal", exp100_cal_dir), ("idea012_exp122_margin", cand_dir)):
-                    lineup = list(bg)
-                    lineup.insert(focal_seat, lbl)
-                    seats = []
-                    for s_i, nm in enumerate(lineup):
-                        d_p = mdir if nm == lbl else opp_specs[nm]
-                        seats.append({
-                            "seat": s_i,
-                            "label": nm,
-                            "weights": str(d_p / "model.onnx"),
-                            "manifest": str(d_p / "manifest.json"),
-                        })
-                    paired_rows.append({
-                        "id": f"ood-{mid}-t{t_idx}-{lbl}",
-                        "map_id": mid,
-                        "seed": seed_t,
-                        "map": str(mpath),
-                        "seat_count": sc,
-                        "seats": seats,
-                    })
-
+    paired_rows = _build_exp122_ood_rows(cand_dir=cand_dir, exp100_cal_dir=exp100_cal_dir)
     paired_records = run_tinybrains_matches_and_decode(
         paired_rows,
         replays_dir=IDEA012_RUNS_DIR / "exp122_ood_replays",
@@ -606,27 +648,13 @@ def run_exp122(
         bridge=bridge,
         reuse_existing=True,
     )
-    cand_ood = [next(s for s in r["seats"] if s["label"] == "idea012_exp122_margin") for r in paired_records if any(s["label"] == "idea012_exp122_margin" for s in r["seats"])]
-    base_ood = [next(s for s in r["seats"] if s["label"] == "exp100_cal") for r in paired_records if any(s["label"] == "exp100_cal" for s in r["seats"])]
-
-    ood_by_key_c = {(r["map_id"], r["seed"]): next(s for s in r["seats"] if s["label"] == "idea012_exp122_margin") for r in paired_records if any(s["label"] == "idea012_exp122_margin" for s in r["seats"])}
-    ood_by_key_b = {(r["map_id"], r["seed"]): next(s for s in r["seats"] if s["label"] == "exp100_cal") for r in paired_records if any(s["label"] == "exp100_cal" for s in r["seats"])}
-    ood_deltas: dict[str, list[float]] = {}
-    for (mid, seed_k), cs in ood_by_key_c.items():
-        bs = ood_by_key_b[(mid, seed_k)]
-        ood_deltas.setdefault(mid, []).append((float(cs["rank_pct"]) - float(bs["rank_pct"])) * 100.0)
 
     out = {
         "exp": "EXP-122",
         "onnx_metrics": onnx_metrics,
         "t07_forks_summary": forks_res["summary"],
         "same_seed_h2h_2p": h2h_summary,
-        "ood_paired_eval": {
-            "matches_per_model": len(cand_ood),
-            "candidate": summarize_wasm_seat_metrics(cand_ood),
-            "baseline": summarize_wasm_seat_metrics(base_ood),
-            "bootstrap_ci": map_clustered_bootstrap_ci(ood_deltas, n_boot=10_000, seed=20261227),
-        },
+        "ood_paired_eval": _summarize_exp122_ood_records(paired_records),
     }
     _write_json(IDEA012_RUNS_DIR / "exp122_full_eval.json", out)
     return out
@@ -744,7 +772,7 @@ def run_exp123(bridge: WasmBridge) -> dict[str, Any]:
     return out
 
 
-def run_exp124(bridge: WasmBridge, workers: int = 2) -> dict[str, Any]:
+def run_exp124(bridge: WasmBridge, workers: int = 2, reuse_replays: bool = False) -> dict[str, Any]:
     """EXP-124 (T13)：机会成本差值 + 局部战术紧迫度 + 条件化 STAY 偏置对比全局 -0.75，汇报 M67–M69、M36、M40。"""
     raw_k4_cal = load_exp100_base_model(stay_logit_bias=-0.75)
     raw_k4_unbiased = load_exp100_base_model(stay_logit_bias=0.0)
@@ -858,6 +886,7 @@ def run_exp124(bridge: WasmBridge, workers: int = 2) -> dict[str, Any]:
             max_turns=1000,
             workers=workers,
             bridge=bridge,
+            reuse_existing=reuse_replays,
         )
         h2h_vs_cal = _summarize_tinybrains_h2h(h2h_recs, "idea012_exp124_tactical", "exp100_cal")
 
@@ -990,6 +1019,80 @@ def run_exp125(bridge: WasmBridge, workers: int = 2) -> dict[str, Any]:
     return out
 
 
+def redecode_affected_reports(bridge: WasmBridge, h2h_seeds: int = 2, workers: int = 2) -> dict[str, Any]:
+    """仅用修复后的 (owner, ant_id) 解码逻辑重解已有 EXP-122/EXP-124 tinybrains 回放并刷新汇总。"""
+    live_dir = resolve_repo_asset("runs/eval_repro_audit/live_season_maps")
+    maps_2p = _load_maps_from_dir(live_dir, players_filter=2)
+    exp100_cal_dir = resolve_model_dir("exp100_cal")
+
+    # 1) 重解 EXP-122 H2H 与 OOD 配对回放
+    cand122_dir = MODELS_OUT_ROOT / "idea012_exp122_margin"
+    h2h122_rows = _build_same_seed_h2h_rows(
+        maps_2p,
+        cand_dir=cand122_dir,
+        base_dir=exp100_cal_dir,
+        cand_label="idea012_exp122_margin",
+        base_label="exp100_cal",
+        n_seeds=h2h_seeds,
+        base_seed=20261227,
+    )
+    h2h122_recs = run_tinybrains_matches_and_decode(
+        h2h122_rows,
+        replays_dir=IDEA012_RUNS_DIR / "exp122_h2h_replays",
+        max_turns=1000,
+        workers=workers,
+        bridge=bridge,
+        reuse_existing=True,
+    )
+    ood122_rows = _build_exp122_ood_rows(cand_dir=cand122_dir, exp100_cal_dir=exp100_cal_dir)
+    ood122_recs = run_tinybrains_matches_and_decode(
+        ood122_rows,
+        replays_dir=IDEA012_RUNS_DIR / "exp122_ood_replays",
+        max_turns=1000,
+        workers=workers,
+        bridge=bridge,
+        reuse_existing=True,
+    )
+    p122 = IDEA012_RUNS_DIR / "exp122_full_eval.json"
+    d122 = json.loads(p122.read_text(encoding="utf-8"))
+    d122["same_seed_h2h_2p"] = _summarize_tinybrains_h2h(h2h122_recs, "idea012_exp122_margin", "exp100_cal")
+    d122["ood_paired_eval"] = _summarize_exp122_ood_records(ood122_recs)
+    _write_json(p122, d122)
+
+    # 2) 重解 EXP-124 H2H 回放
+    cand124_dir = MODELS_OUT_ROOT / "idea012_exp124_tactical"
+    h2h124_rows = _build_same_seed_h2h_rows(
+        maps_2p,
+        cand_dir=cand124_dir,
+        base_dir=exp100_cal_dir,
+        cand_label="idea012_exp124_tactical",
+        base_label="exp100_cal",
+        n_seeds=1,
+        base_seed=20264500,
+    )
+    h2h124_recs = run_tinybrains_matches_and_decode(
+        h2h124_rows,
+        replays_dir=IDEA012_RUNS_DIR / "exp124_h2h_replays",
+        max_turns=1000,
+        workers=workers,
+        bridge=bridge,
+        reuse_existing=True,
+    )
+    p124 = IDEA012_RUNS_DIR / "exp124_t13_conditional_stay.json"
+    d124 = json.loads(p124.read_text(encoding="utf-8"))
+    d124["same_seed_h2h_vs_exp100_cal"] = _summarize_tinybrains_h2h(h2h124_recs, "idea012_exp124_tactical", "exp100_cal")
+    _write_json(p124, d124)
+
+    return {
+        "exp122_h2h_cand_post_blocked": d122["same_seed_h2h_2p"]["candidate"]["m36_post_arb_blocked_rate"],
+        "exp122_h2h_base_post_blocked": d122["same_seed_h2h_2p"]["baseline"]["m36_post_arb_blocked_rate"],
+        "exp122_ood_cand_post_blocked": d122["ood_paired_eval"]["candidate"]["m36_post_arb_blocked_rate"],
+        "exp122_ood_base_post_blocked": d122["ood_paired_eval"]["baseline"]["m36_post_arb_blocked_rate"],
+        "exp124_h2h_cand_post_blocked": d124["same_seed_h2h_vs_exp100_cal"]["candidate"]["m36_post_arb_blocked_rate"],
+        "exp124_h2h_base_post_blocked": d124["same_seed_h2h_vs_exp100_cal"]["baseline"]["m36_post_arb_blocked_rate"],
+    }
+
+
 def run_stage2_collect(bridge: WasmBridge, max_pairs: int = 240, horizon: int = 4) -> dict[str, Any]:
     replays = _select_exp100_cal_replays(max_h2h=60, max_multiseat=16)
     pairs = collect_counterfactual_priority_pairs(bridge, replays, target_label="exp100_cal", horizon=horizon, max_pairs=max_pairs)
@@ -1004,33 +1107,36 @@ def run_stage2_train(
     batch_size: int = 32,
     lr: float = 1e-3,
     device: str = "auto",
+    use_flock: bool = True,
+    lock_path: Path = LOCAL_GPU_LOCK_PATH,
 ) -> dict[str, Any]:
-    doc = json.loads(pairs_path.read_text(encoding="utf-8"))
-    pairs = doc["pairs"]
-    out_pt = IDEA012_RUNS_DIR / "stage2_prio_cal" / "best.pt"
-    res = train_priority_calibrator(
-        pairs=pairs,
-        out_weights=out_pt,
-        epochs=epochs,
-        batch_size=batch_size,
-        lr=lr,
-        device_str=device,
-    )
-    if res.get("status") == "trained":
-        ckpt = torch.load(out_pt, map_location="cpu", weights_only=True)
-        base = load_exp100_base_model()
-        pol = Idea012WavefrontPolicy(base, priority_mode="margin_calibrated", use_prio_head=True).eval()
-        assert pol.prio_head is not None
-        pol.prio_head.load_state_dict(ckpt["prio_head"], strict=True)
-        out_dir = MODELS_OUT_ROOT / "idea012_stage2_calibrated"
-        res["onnx_probe"] = export_and_probe_onnx(
-            pol,
-            out_dir=out_dir,
-            method="EXP-125 Stage 2: counterfactual pairwise calibrated 1x1 prio_head on frozen exp100_cal",
-            strict_certify=True,
+    with _shared_gpu_lock(use_flock=use_flock, lock_path=lock_path):
+        doc = json.loads(pairs_path.read_text(encoding="utf-8"))
+        pairs = doc["pairs"]
+        out_pt = IDEA012_RUNS_DIR / "stage2_prio_cal" / "best.pt"
+        res = train_priority_calibrator(
+            pairs=pairs,
+            out_weights=out_pt,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr=lr,
+            device_str=device,
         )
-    _write_json(IDEA012_RUNS_DIR / "stage2_train_summary.json", res)
-    return res
+        if res.get("status") == "trained":
+            ckpt = torch.load(out_pt, map_location="cpu", weights_only=True)
+            base = load_exp100_base_model()
+            pol = Idea012WavefrontPolicy(base, priority_mode="margin_calibrated", use_prio_head=True).eval()
+            assert pol.prio_head is not None
+            pol.prio_head.load_state_dict(ckpt["prio_head"], strict=True)
+            out_dir = MODELS_OUT_ROOT / "idea012_stage2_calibrated"
+            res["onnx_probe"] = export_and_probe_onnx(
+                pol,
+                out_dir=out_dir,
+                method="EXP-125 Stage 2: counterfactual pairwise calibrated 1x1 prio_head on frozen exp100_cal",
+                strict_certify=True,
+            )
+        _write_json(IDEA012_RUNS_DIR / "stage2_train_summary.json", res)
+        return res
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1038,7 +1144,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--stage",
         default="all",
-        choices=("all", "exp120", "exp121", "exp122", "exp123", "exp124", "exp125", "summary", "stage2-collect", "stage2-train"),
+        choices=("all", "exp120", "exp121", "exp122", "exp123", "exp124", "exp125", "redecode", "summary", "stage2-collect", "stage2-train"),
     )
     ap.add_argument("--workers", type=int, default=2, help="CPU 子进程并行数（强制上限 <= 2）")
     ap.add_argument("--h2h-seeds", type=int, default=2, help="EXP-122 同种子 H2H 每张图随机种子数")
@@ -1050,6 +1156,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--no-flock", action="store_true", help="跳过本地共享 GPU 文件锁（用于 4090 独占并发槽位）")
+    ap.add_argument("--reuse-replays", action="store_true", help="复用已有 tinybrains 回放仅重做解码统计")
     return ap
 
 
@@ -1059,6 +1167,10 @@ def main(argv: list[str] | None = None) -> None:
     os.environ["TINYBRAINS_REGISTRY"] = resolve_registry_path()
     IDEA012_TMP_DIR.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(IDEA012_TMP_DIR)
+    if args.stage in ("stage2-train", "stage2-collect"):
+        cur_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").strip()
+        if "expandable_segments:True" not in cur_conf:
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = f"{cur_conf},expandable_segments:True" if cur_conf else "expandable_segments:True"
     workers = max(1, min(2, int(args.workers)))
 
     with WasmBridge() as bridge:
@@ -1080,10 +1192,13 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(run_exp123(bridge), indent=2, ensure_ascii=False))
             return
         if args.stage == "exp124":
-            print(json.dumps(run_exp124(bridge, workers=workers), indent=2, ensure_ascii=False))
+            print(json.dumps(run_exp124(bridge, workers=workers, reuse_replays=args.reuse_replays), indent=2, ensure_ascii=False))
             return
         if args.stage == "exp125":
             print(json.dumps(run_exp125(bridge, workers=workers), indent=2, ensure_ascii=False))
+            return
+        if args.stage == "redecode":
+            print(json.dumps(redecode_affected_reports(bridge, h2h_seeds=args.h2h_seeds, workers=workers), indent=2, ensure_ascii=False))
             return
         if args.stage == "summary":
             r120 = json.loads((IDEA012_RUNS_DIR / "exp120_t10_audit.json").read_text(encoding="utf-8"))
@@ -1111,7 +1226,14 @@ def main(argv: list[str] | None = None) -> None:
             p_cf = IDEA012_RUNS_DIR / "stage2_cf_pairs.json"
             if not p_cf.exists():
                 run_stage2_collect(bridge, max_pairs=args.cf_pairs)
-            print(json.dumps(run_stage2_train(p_cf, epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, device=args.device), indent=2, ensure_ascii=False))
+            print(json.dumps(run_stage2_train(
+                p_cf,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                device=args.device,
+                use_flock=not args.no_flock,
+            ), indent=2, ensure_ascii=False))
             return
 
         # 执行完整 Stage 1 冻结权重实验队列（EXP-120 .. EXP-125）

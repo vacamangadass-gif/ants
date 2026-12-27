@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 import onnxruntime as ort
@@ -31,7 +32,13 @@ from tb_baselines.idea012_arbitration import (
     train_priority_calibrator,
 )
 from tb_baselines.planes import MOVES, encode
-from tools.run_idea012 import CLI, _build_same_seed_h2h_rows
+from tools.run_idea012 import (
+    CLI,
+    _build_same_seed_h2h_rows,
+    _shared_gpu_lock,
+    build_parser,
+    run_tinybrains_matches_and_decode,
+)
 
 
 def _scratch_subdir(name: str) -> Path:
@@ -421,3 +428,133 @@ def test_m75_three_backend_parity_pytorch_ort_tract_and_same_seed_h2h():
     agg = summarize_wasm_seat_metrics([dummy_seat])
     assert agg["m36_raw_blocked_rate"] == MISSING_VALUE
     assert agg["m38_arb_rewrite_rate"] == MISSING_VALUE
+
+
+def test_tinybrains_decoder_keys_nxt_pos_by_owner_and_ant_id_and_gpu_lock():
+    # 回归测试 1：两座位均持有 ant.id == 0 时，seat 0 被水或食物阻挡而 seat 1 正常移动，nxt_pos 严禁跨座位覆盖
+    from collections import deque
+
+    map_path = resolve_repo_asset("maps/basic-tiny-2p.json")
+    board_map = json.loads(map_path.read_text(encoding="utf-8"))
+    rows_h, cols_w = int(board_map["rows"]), int(board_map["cols"])
+
+    with WasmBridge() as bridge:
+        wg = bridge.worldgen(seed=919, board_map=board_map, max_turns=25)
+        ws = wg["wave_state"]
+        deltas = []
+        blocked_turn_found = False
+
+        for _ in range(22):
+            views = sorted(bridge.observe(ws), key=lambda v: int(v["seat"]))
+            obs0, obs1 = views[0]["view"], views[1]["view"]
+            b0 = encode(obs0)[0]
+            b1 = encode(obs1)[0]
+            water0 = b0[3] != 0
+            food0 = b0[2] != 0
+            blocked1 = (b1[3] != 0) | (b1[2] != 0)
+
+            o0_chars = ["-"] * len(obs0["mine"])
+            o1_chars = ["-"] * len(obs1["mine"])
+            dirs = [("N", -1, 0), ("E", 0, 1), ("S", 1, 0), ("W", 0, -1)]
+
+            a0_idx = list(obs0["ids"]).index(0)
+            r0, c0 = int(obs0["mine"][a0_idx][0]), int(obs0["mine"][a0_idx][1])
+            a1_idx = list(obs1["ids"]).index(0)
+            r1, c1 = int(obs1["mine"][a1_idx][0]), int(obs1["mine"][a1_idx][1])
+
+            # 令 seat 1 的 ant_id=0 向无阻挡且无友方占据的空地移动，保持 post_blocked == 0
+            occ1 = {(int(p[0]), int(p[1])) for p in obs1["mine"]}
+            for ch, dr, dc in dirs:
+                nr1, nc1 = (r1 + dr) % rows_h, (c1 + dc) % cols_w
+                if not bool(blocked1[nr1, nc1]) and (nr1, nc1) not in occ1:
+                    o1_chars[a1_idx] = ch
+                    break
+
+            occ0 = {(int(p[0]), int(p[1])) for p in obs0["mine"]}
+            hit_dir = None
+            for ch, dr, dc in dirs:
+                nr0, nc0 = (r0 + dr) % rows_h, (c0 + dc) % cols_w
+                if bool(water0[nr0, nc0]):
+                    hit_dir = ch
+                    break
+            if hit_dir is not None:
+                o0_chars[a0_idx] = hit_dir
+                blocked_turn_found = True
+            else:
+                # 确定性 BFS 避开食物与己方蚁群，寻找通往最近已知永久水域的最短路径
+                q = deque([(r0, c0, None)])
+                vis = {(r0, c0)}
+                step_dir = None
+                while q and step_dir is None:
+                    cr, cc, first_ch = q.popleft()
+                    for ch, dr, dc in dirs:
+                        nr, nc = (cr + dr) % rows_h, (cc + dc) % cols_w
+                        cand_first = ch if first_ch is None else first_ch
+                        if bool(water0[nr, nc]):
+                            step_dir = cand_first
+                            break
+                        if not bool(food0[nr, nc]) and (nr, nc) not in occ0 and (nr, nc) not in vis:
+                            vis.add((nr, nc))
+                            q.append((nr, nc, cand_first))
+                if step_dir is not None:
+                    o0_chars[a0_idx] = step_dir
+
+            step_res = bridge.step(ws, ["".join(o0_chars), "".join(o1_chars)])
+            ws = step_res["wave_state"]
+            deltas.append(step_res["replay_delta"][0])
+            if blocked_turn_found:
+                break
+
+        assert blocked_turn_found is True
+        replay_dir = _scratch_subdir("colliding_ant_id_decode")
+        replay_obj = {
+            "seed": 919,
+            "max_turns": 25,
+            "turns": len(deltas),
+            "reason": "turn_limit",
+            "map": board_map,
+            "seats": [{"seat": 0, "label": "s0"}, {"seat": 1, "label": "s1"}],
+            "engine_ranks": [1, 1],
+            "scores": [1, 1],
+            "deltas": deltas,
+        }
+        (replay_dir / "collide_match.json").write_text(json.dumps(replay_obj), encoding="utf-8")
+        decoded = run_tinybrains_matches_and_decode(
+            rows=[{
+                "id": "collide_match",
+                "map_id": "basic-tiny-2p",
+                "seed": 919,
+                "map": str(map_path),
+                "seat_count": 2,
+            }],
+            replays_dir=replay_dir,
+            max_turns=25,
+            workers=1,
+            bridge=bridge,
+            reuse_existing=True,
+        )
+        assert decoded[0]["seats"][0]["post_blocked"] == 1
+        assert decoded[0]["seats"][1]["post_blocked"] == 0
+
+    # 回归测试 2：CLI --no-flock 解析与 _shared_gpu_lock 真实文件锁与显存环境变量设置
+    parsed_default = build_parser().parse_args(["--stage", "stage2-train"])
+    parsed_no_flock = build_parser().parse_args(["--stage", "stage2-train", "--no-flock"])
+    assert parsed_default.no_flock is False
+    assert parsed_no_flock.no_flock is True
+
+    lock_file = _scratch_subdir("gpu_lock_test") / "local_gpu.lock"
+    probe_code = (
+        "import fcntl, sys; "
+        "f = open(sys.argv[1], 'a+'); "
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)"
+    )
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    with _shared_gpu_lock(use_flock=True, lock_path=lock_file):
+        assert "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+        held_probe = subprocess.run([sys.executable, "-c", probe_code, str(lock_file)], capture_output=True, text=True)
+        assert held_probe.returncode != 0
+    free_probe = subprocess.run([sys.executable, "-c", probe_code, str(lock_file)], capture_output=True, text=True)
+    assert free_probe.returncode == 0
+    with _shared_gpu_lock(use_flock=False, lock_path=lock_file):
+        bypass_probe = subprocess.run([sys.executable, "-c", probe_code, str(lock_file)], capture_output=True, text=True)
+        assert bypass_probe.returncode == 0
