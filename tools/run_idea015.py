@@ -770,10 +770,17 @@ def get_experiment_variants(exp_id: str) -> list[TrainVariant]:
     raise ValueError(f"未知实验编号 '{exp_id}'（支持：EXP-151 .. EXP-155）")
 
 
-def _forward_train_logits(model: torch.nn.Module, boards: torch.Tensor, mem: torch.Tensor | None, memory_mode: str | None) -> torch.Tensor:
+def _forward_train_logits(
+    model: torch.nn.Module,
+    boards: torch.Tensor,
+    mem: torch.Tensor | None,
+    memory_mode: str | None,
+) -> torch.Tensor:
     if memory_mode in ("wavefront", "where"):
         return model.forward_raw(boards, mem)[0]
-    return model(boards)
+    if hasattr(model, "raw_logits"):
+        return model.raw_logits(boards)
+    raise TypeError(f"memory={memory_mode!r} 模型缺少 raw_logits 接口，禁止在训练或验证阶段隐式执行碰撞仲裁")
 
 
 def _acquire_gpu_lock(use_lock: bool, lock_path: Path):
@@ -994,7 +1001,7 @@ def train_single_variant(
         if select_val < best_val:
             best_val = select_val
             with ema.average_scope(model):
-                ckpt_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                ckpt_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             torch.save(
                 {
                     "trunk": ckpt_state,
@@ -1225,10 +1232,10 @@ def run_stage2_experiment(
 
     rows = bc_mod.Rows(resolved_data)
     need_wf = any(v.memory == "wavefront" for v in variants)
+    wf_mem_zlib: list[bytes] | None = None
     if need_wf:
         wf_probe = build_idea015_model(variants[0].cfg if variants[0].memory == "wavefront" else {"arch": "res_trunk", "channels": 16, "blocks": 1}, memory="wavefront").eval()
-        rows.wavefront_planes = 6
-        rows.wavefront_mem_zlib = bc_mod.precompute_wavefront_memory(rows, wf_probe.step_memory_i8, 6)
+        wf_mem_zlib = bc_mod.precompute_wavefront_memory(rows, wf_probe.step_memory_i8, 6)
         del wf_probe
 
     train_idx, val_idx = bc_mod.episode_split_indices(rows, holdout=0.05, rng=random.Random(20261227))
@@ -1239,6 +1246,13 @@ def run_stage2_experiment(
     results_by_variant: dict[str, list[dict[str, Any]]] = {}
     with _acquire_gpu_lock(use_gpu_lock, lock_path):
         for var in variants:
+            # 仅对 wavefront 变体挂载 6 通道预计算缓存，防止 where(2ch) 误读 wavefront 缓存
+            if var.memory == "wavefront":
+                rows.wavefront_planes = 6
+                rows.wavefront_mem_zlib = wf_mem_zlib
+            else:
+                rows.wavefront_planes = 0
+                rows.wavefront_mem_zlib = None
             var_runs = []
             for s in seeds:
                 run_sub = exp_run_dir / var.variant_id / f"seed_{s}"

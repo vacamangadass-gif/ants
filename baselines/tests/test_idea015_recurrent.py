@@ -598,3 +598,153 @@ class TestStage2CLIReadiness:
             if orig_reg is not None:
                 os.environ["TINYBRAINS_REGISTRY"] = orig_reg
 
+    def test_zero_memory_train_and_val_skips_arbitration_on_colliding_ants(self):
+        from tb_baselines.train import bc as bc_mod
+
+        env = _tinybrains_env()
+        os.environ["TINYBRAINS_REGISTRY"] = env["TINYBRAINS_REGISTRY"]
+        os.environ["TMPDIR"] = env["TMPDIR"]
+        run_idea015.ensure_runtime_env()
+
+        work = SCRATCH_ROOT / "zero_mem_collision_val_audit"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True, exist_ok=True)
+        data_gz = work / "colliding.jsonl.gz"
+
+        # 构造两只相邻蚂蚁同时瞄准同一空格 (4, 5) 的冲突样本：(4,4)->E=(4,5) 与 (5,5)->N=(4,5)
+        header = {"kind": "teacher-rollout", "engine_digest": run_idea015.EXPECTED_DIGEST, "memory": ["food_seen", "hill_foe_seen"], "teacher_remembers": True}
+        colliding_obs = {
+            "size": [24, 24],
+            "mine": [[4, 4], [5, 5]],
+            "foes": [[14, 14, 1]],
+            "food": [[4, 8]],
+            "hills": [[2, 2, 0], [18, 18, 1]],
+            "water": {"rle": [0, 24 * 24]},
+            "vis": {"rle": [1, 24 * 24]},
+            "ids": [1, 2],
+        }
+        with gzip.open(data_gz, "wt", encoding="utf-8") as f:
+            f.write(json.dumps(header) + "\n")
+            for ep in range(4):
+                for t in range(2):
+                    row = {"o": colliding_obs, "k": [ep, 0, t], "m": {}, "a": "EN"}
+                    f.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+        rows = bc_mod.Rows(data_gz)
+        train_idx, val_idx = bc_mod.episode_split_indices(rows, holdout=0.25, rng=random.Random(2026))
+        var = run_idea015.TrainVariant(
+            variant_id="zero_mem_colliding_probe",
+            cfg={"arch": "res_trunk", "channels": 16, "blocks": 2, "dilate": True},
+            memory=None,
+            role="zero_memory_collision_regression",
+        )
+        res = run_idea015.train_single_variant(
+            variant=var,
+            rows=rows,
+            train_idx=train_idx,
+            val_idx=val_idx,
+            out_run_dir=work / "run",
+            model_out_dir=work / "model",
+            seed=7,
+            epochs=80,
+            batch_size=1,
+            lr=2e-2,
+            bc_workers=0,
+            grad_spike_threshold=5.0,
+            stay_detour_bias=6.0,
+            stay_logit_bias=-0.75,
+            arbitrate_rounds=3,
+            resume=False,
+            target_device="cpu",
+        )
+
+        # 加载 best.pt 核对 val_loss 严格等于未仲裁 raw_logits CE（不包含 -1e4 仲裁惩罚）
+        ckpt = torch.load(work / "run" / "best.pt", map_location="cpu", weights_only=True)
+        eval_model = build_idea015_model(var.cfg, memory=None, arbitrate_rounds=3, stay_detour_bias=6.0).eval()
+        eval_model.load_state_dict(ckpt["trunk"], strict=True)
+
+        val_chunks = bc_mod.batches(rows, val_idx, 1, random.Random(7 + 99), shuffle=False)
+        raw_loss_sum, arb_loss_sum, w_sum = 0.0, 0.0, 0.0
+        with torch.no_grad():
+            for chunk in val_chunks:
+                boards_cpu, _, b_cpu, r_cpu, c_cpu, y_cpu, w_cpu = bc_mod._prepare_cpu_batch(
+                    rows, chunk, False, board_balance="sqrt", return_weights=True
+                )
+                raw_pol = eval_model.raw_logits(boards_cpu)
+                arb_pol = eval_model(boards_cpu)
+                raw_ce = torch.nn.functional.cross_entropy(bc_mod.ant_logits(raw_pol, b_cpu, r_cpu, c_cpu).float(), y_cpu, reduction="none")
+                arb_ce = torch.nn.functional.cross_entropy(bc_mod.ant_logits(arb_pol, b_cpu, r_cpu, c_cpu).float(), y_cpu, reduction="none")
+                w_f = w_cpu.double()
+                raw_loss_sum += float((raw_ce.double() * w_f).sum().item())
+                arb_loss_sum += float((arb_ce.double() * w_f).sum().item())
+                w_sum += float(w_f.sum().item())
+
+        exact_raw_val = raw_loss_sum / max(w_sum, 1e-12)
+        exact_arb_val = arb_loss_sum / max(w_sum, 1e-12)
+        recorded_best_val = res["history"]["best_val_loss"]
+        assert exact_arb_val > 1000.0, f"预期冲突蚂蚁仲裁后 CE > 1000，实际 {exact_arb_val}"
+        assert recorded_best_val < 5.0, f"val_loss 不应包含仲裁 -1e4 惩罚，实际 {recorded_best_val}"
+        assert abs(recorded_best_val - exact_raw_val) < 1e-4, f"best_val_loss ({recorded_best_val}) 与 raw_logits CE ({exact_raw_val}) 不一致"
+
+    def test_exp155_mixed_memory_stage2_isolates_0ch_2ch_6ch(self):
+        env = _tinybrains_env()
+        os.environ["TINYBRAINS_REGISTRY"] = env["TINYBRAINS_REGISTRY"]
+        os.environ["TMPDIR"] = env["TMPDIR"]
+        run_idea015.ensure_runtime_env()
+
+        work = SCRATCH_ROOT / "exp155_mixed_mem_smoke"
+        if work.exists():
+            shutil.rmtree(work)
+        (work / "data").mkdir(parents=True, exist_ok=True)
+        (work / "models").mkdir(parents=True, exist_ok=True)
+        (work / "runs").mkdir(parents=True, exist_ok=True)
+        data_gz = work / "data" / "tiny_exp155.jsonl.gz"
+
+        header = {"kind": "teacher-rollout", "engine_digest": run_idea015.EXPECTED_DIGEST, "memory": ["food_seen", "hill_foe_seen"], "teacher_remembers": True}
+        obs = {
+            "size": [24, 24],
+            "mine": [[4, 4], [5, 5]],
+            "foes": [[14, 14, 1]],
+            "food": [[4, 8]],
+            "hills": [[2, 2, 0], [18, 18, 1]],
+            "water": {"rle": [0, 24 * 24]},
+            "vis": {"rle": [1, 24 * 24]},
+            "ids": [1, 2],
+        }
+        with gzip.open(data_gz, "wt", encoding="utf-8") as f:
+            f.write(json.dumps(header) + "\n")
+            for ep in range(4):
+                for t in range(2):
+                    f.write(json.dumps({"o": obs, "k": [ep, 0, t], "m": {"food_seen": [[4, 8]], "hill_foe_seen": [[18, 18]]}, "a": "EN"}, separators=(",", ":")) + "\n")
+
+        report = run_idea015.run_stage2_experiment(
+            exp_id="EXP-155",
+            data_path=data_gz,
+            seeds=[0],
+            epochs=1,
+            batch_size=4,
+            lr=1e-3,
+            bc_workers=0,
+            use_gpu_lock=False,
+            smoke=True,
+            resume=False,
+            eval_h2h=False,
+            max_turns_eval=20,
+            work_root=REPO_ROOT,
+            runs_dir=work / "runs",
+            models_root=work / "models",
+            target_device="cpu",
+        )
+        variants = report["variants"]
+        assert set(variants.keys()) == {
+            "zero_mem_feedforward_res_trunk",
+            "zero_mem_gppn_k4",
+            "zero_mem_gppn_k6",
+            "where_2b_gppn_k4_ref",
+            "wf_6b_gppn_k4_ref",
+        }
+        for vid, info in variants.items():
+            assert info["val_loss_mean"] < 10.0, f"{vid} val_loss 异常: {info['val_loss_mean']}"
+            assert info["pass_all_gates"] is True, f"{vid} 未通过门禁"
+
