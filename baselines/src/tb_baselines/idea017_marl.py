@@ -2304,7 +2304,8 @@ class _RankingGroup:
             board_idx = np.zeros(m, dtype=np.int64)
             r_idx = np.zeros(m, dtype=np.int64)
             c_idx = np.zeros(m, dtype=np.int64)
-            rank_buf = np.tile(np.arange(N_MOVES, dtype=np.int64), (m, 1))
+            # 填充位仅 STAY(4) 合法，首动作必须设为 STAY 以免聚集非法方向产生 -inf 对数概率
+            rank_buf = np.tile(np.array([4, 0, 1, 2, 3], dtype=np.int64), (m, 1))
             legal_buf = np.zeros((m, N_MOVES), dtype=bool)
             legal_buf[:, 4] = True
             old_lp_buf = np.zeros(m, dtype=np.float32)
@@ -2767,6 +2768,7 @@ def update_ranking_mappo(
                 if critic_only:
                     values = model.forward_critic(mb.boards, mb.mem_in, mb.privileged)
                     v_loss = F.mse_loss(values.float(), mb.ret)
+                    assert torch.isfinite(v_loss), f"critic_only 非有限损失: v_loss={v_loss.item()}"
                     critic_opt.zero_grad(set_to_none=True)
                     v_loss.backward()
                     _step_optimizer(critic_opt, list(model.critic_parameters()), None)
@@ -2783,9 +2785,11 @@ def update_ranking_mappo(
                 else:
                     masked_cat = torch.where(mb.legal_masks, per_ant, torch.full_like(per_ant, -float("inf")))
                     cat_logp = torch.log_softmax(masked_cat, dim=-1)
-                    new_lp = cat_logp.gather(1, mb.rankings[:, 0:1]).squeeze(1)
+                    safe_act = torch.where(mb.mask > 0, mb.rankings[:, 0], torch.full_like(mb.rankings[:, 0], 4))
+                    raw_new_lp = cat_logp.gather(1, safe_act.unsqueeze(1)).squeeze(1)
+                    new_lp = torch.where(mb.mask > 0, raw_new_lp, torch.zeros_like(raw_new_lp))
 
-                log_ratio = (new_lp - mb.old_lp) * mb.mask
+                log_ratio = torch.where(mb.mask > 0, new_lp - mb.old_lp, torch.zeros_like(new_lp))
                 ratio = torch.exp(log_ratio)
                 approx_ant = ((ratio - 1.0) - log_ratio) * mb.mask
                 mean_approx_kl = approx_ant.sum() / max(1, mb.n)
@@ -2834,6 +2838,16 @@ def update_ranking_mappo(
                     anchor_kl = torch.zeros((), device=dev, dtype=torch.float32)
 
                 loss = policy_loss + 0.5 * value_loss - entropy_coef * ent + kl_coef * anchor_kl
+                assert (
+                    torch.isfinite(policy_loss)
+                    & torch.isfinite(value_loss)
+                    & torch.isfinite(ent)
+                    & torch.isfinite(anchor_kl)
+                    & torch.isfinite(loss)
+                ), (
+                    f"PPO 更新出现非有限损失: policy={policy_loss.item()}, "
+                    f"value={value_loss.item()}, ent={ent.item()}, anchor_kl={anchor_kl.item()}"
+                )
                 actor_opt.zero_grad(set_to_none=True)
                 critic_opt.zero_grad(set_to_none=True)
                 loss.backward()

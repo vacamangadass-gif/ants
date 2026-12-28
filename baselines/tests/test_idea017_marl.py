@@ -616,3 +616,111 @@ def test_rl_multiseed_single_bias_consistency_across_val_blind_and_onnx(tmp_path
     )
     assert rep["blind_eval"]["per_seed"]["11"]["overall"] == expected_blind["per_seed"]["11"]["overall"]
     assert rep["blind_eval"]["candidate_weighted_rank_pct_mean"] == expected_blind["candidate_weighted_rank_pct_mean"]
+
+
+def test_categorical_raw_padded_minibatch_finite_and_trainable(tmp_path: Path) -> None:
+    # 回归测试（#104）：验证 categorical_raw 在 _bucket 填充行（mask=0）下不出现 -inf*0=NaN，且训练更新后损失与权重保持有限
+    pt = _make_dummy_wavefront_pt(tmp_path / "cat_init.pt")
+    actor, _ = load_wavefront_actor(pt, torch.device("cpu"), stay_logit_bias=-0.75)
+    for p in actor.parameters():
+        p.requires_grad_(True)
+    actor.train()
+    anchor, _ = load_wavefront_actor(pt, torch.device("cpu"), stay_logit_bias=-0.75)
+    model = ActorCriticWithSeparateCritic(actor, privileged_dim=11, critic_channels=40)
+    a_opt = torch.optim.AdamW(list(model.actor_parameters()), lr=1e-3)
+    c_opt = torch.optim.AdamW(list(model.critic_parameters()), lr=1e-3)
+
+    h, w = 24, 24
+    board = np.zeros((1, N_PLANES, h, w), dtype=np.int8)
+    board[0, 6] = 1
+    mine = [[5, 5], [5, 8], [8, 5]]  # 3 蚁 < 256，强制触发 _bucket 填充 253 行
+    for r, c in mine:
+        board[0, 0, r, c] = 1
+    mem_np = np.zeros((1, 6, h, w), dtype=np.int8)
+    priv_np = np.zeros((1, 11), dtype=np.float32)
+
+    board_t = torch.from_numpy(board)
+    mem_t = torch.from_numpy(mem_np)
+    with torch.no_grad():
+        logits = model.forward_actor_raw(board_t, mem_t)
+        per_ant = logits[0, :, [5, 5, 8], [5, 8, 5]].T.float()
+        legal = compute_legal_action_mask(board_t)[0, :, [5, 5, 8], [5, 8, 5]].T
+        masked_cat = torch.where(legal, per_ant, torch.full_like(per_ant, -float("inf")))
+        logp_all = torch.log_softmax(masked_cat, dim=-1)
+        picks = np.array([0, 1, 4], dtype=np.int64)
+        old_lp = logp_all.numpy()[np.arange(3), picks].astype(np.float32)
+
+    rankings = np.tile(np.array([0, 1, 2, 3, 4], dtype=np.int64), (3, 1))
+    for i, pk in enumerate(picks):
+        if pk != 0:
+            rankings[i, pk] = 0
+            rankings[i, 0] = pk
+
+    traj = RankingTrajectory(
+        obs=[{"size": [h, w], "mine": mine}],
+        boards=[board],
+        privileged=[priv_np],
+        exec_actions=[picks],
+        prop_actions=[picks],
+        rankings=[rankings],
+        legal_masks=[legal.numpy()],
+        logp=[old_lp],
+        values=[0.2],
+        rewards=[1.0],
+        memories=[mem_np],
+        finished=True,
+        bootstrap_value=0.0,
+    )
+    upd = update_ranking_mappo(
+        model,
+        a_opt,
+        c_opt,
+        [traj],
+        RewardConfig(),
+        torch.device("cpu"),
+        policy_space="categorical_raw",
+        epochs=2,
+        minibatch=1,
+        anchor_model=anchor,
+        kl_coef=0.05,
+        target_kl=0.5,
+    )
+    assert math.isfinite(upd["policy"])
+    assert math.isfinite(upd["value"])
+    assert math.isfinite(upd["anchor_kl"])
+    assert math.isfinite(upd["joint_kl"])
+    for name, p in model.named_parameters():
+        assert torch.isfinite(p).all(), f"参数 {name} 出现非有限值"
+
+    # 端到端 CPU 冒烟：覆盖 EXP-174 categorical_raw 的 warmup + PPO 迭代与保存检查点有限性
+    tiny_map_path = _REPO_ROOT / "maps" / "basic-tiny-2p.json"
+    val_boards = load_board_entries(tiny_map_path.parent)[:1]
+    rl_out = tmp_path / "cat_raw_smoke"
+    res = train_idea017_rl(
+        init_weights=pt,
+        maps_spec=str(tiny_map_path),
+        val_boards=val_boards,
+        out_dir=rl_out,
+        dev=torch.device("cpu"),
+        policy_space="categorical_raw",
+        opponent_specs=["anchor"],
+        val_opponent_weights=pt,
+        critic_warmup_iters=1,
+        iters=2,
+        rollout=4,
+        waves=1,
+        matches_per_wave=1,
+        max_turns=12,
+        epochs=1,
+        minibatch=2,
+        val_interval=1,
+        seed=23,
+    )
+    assert len(res["history"]) == 3
+    for h_rec in res["history"][1:]:
+        assert math.isfinite(h_rec["policy"])
+        assert math.isfinite(h_rec["value"])
+        assert math.isfinite(h_rec["anchor_kl"])
+    ckpt_saved = torch.load(res["best_val_match_pt"], map_location="cpu", weights_only=True)
+    for k_t, t_val in ckpt_saved["trunk"].items():
+        assert torch.isfinite(t_val).all(), f"保存权重 {k_t} 出现非有限值"
