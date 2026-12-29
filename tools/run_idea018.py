@@ -206,6 +206,7 @@ def _cmd_train_psro(args: argparse.Namespace) -> None:
         tau=args.tau,
         stay_detour_bias=args.stay_detour_bias,
         stay_logit_bias=args.stay_logit_bias,
+        sync_stay_bonus=args.sync_stay_bonus,
         device_name=args.device,
         flock_gpu=args.flock_gpu,
         smoke=args.smoke,
@@ -269,6 +270,7 @@ def _cmd_run_stage2(args: argparse.Namespace) -> None:
                 epochs=args.epochs,
                 eps_min=args.eps_min,
                 tau=args.tau,
+                sync_stay_bonus=args.sync_stay_bonus,
                 device_name=args.device,
                 flock_gpu=args.flock_gpu,
                 smoke=args.smoke,
@@ -367,6 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--tau", type=float, default=0.15)
     p_tr.add_argument("--stay-detour-bias", type=float, default=6.0)
     p_tr.add_argument("--stay-logit-bias", type=float, default=-0.75)
+    p_tr.add_argument("--sync-stay-bonus", type=float, default=0.0)
     p_tr.add_argument("--device", default="auto")
     grp_tr_flock = p_tr.add_mutually_exclusive_group()
     grp_tr_flock.add_argument("--flock-gpu", dest="flock_gpu", action="store_true", help="默认开启：获取 shared local_gpu.lock")
@@ -409,6 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s2.add_argument("--epochs", type=int, default=4)
     p_s2.add_argument("--eps-min", type=float, default=0.15)
     p_s2.add_argument("--tau", type=float, default=0.15)
+    p_s2.add_argument("--sync-stay-bonus", type=float, default=0.0)
     p_s2.add_argument("--workers", type=int, default=2)
     p_s2.add_argument("--device", default="auto")
     grp_s2_flock = p_s2.add_mutually_exclusive_group()

@@ -29,6 +29,7 @@ import torch.nn as nn
 from . import export, nets
 from .collect import update_explored_from_obs
 from .env import Env, orders_from_indices
+from .idea014_siege import ConditionalSyncBufferGate
 from .planes import N_MEMORY, N_MOVES, N_PLANES, WAVEFRONT_N_MEMORY, encode, encode_memory, remember
 from .teacher import TacticalLocalTeacher, known
 from .tactical_v2_teacher import TacticalV2Teacher
@@ -2311,6 +2312,7 @@ def train_exp182_regime(
     tau: float = 0.15,
     stay_detour_bias: float = 6.0,
     stay_logit_bias: float = -0.75,
+    sync_stay_bonus: float = 0.0,
     device_name: str = "auto",
     flock_gpu: bool = False,
     smoke: bool = False,
@@ -2318,6 +2320,8 @@ def train_exp182_regime(
     models_root: Path | None = None,
 ) -> dict[str, Any]:
     """执行单种子 EXP-182 对手混合训练、验证对局选模与合规导出。"""
+    if float(sync_stay_bonus) < 0.0:
+        raise ValueError(f"sync_stay_bonus 必须 >= 0.0，实际为 {sync_stay_bonus}")
     train_opps = load_opponents_by_split(manifest_path, split="train", models_root=models_root)
     opp_ids = [e["opponent_id"] for e in train_opps]
     init_pt = init_weights or resolve_existing_path("runs/exp100/k4/best.pt")
@@ -2460,12 +2464,31 @@ def train_exp182_regime(
             with torch.no_grad():
                 export_trunk.trunk.head.bias[4] += float(stay_logit_bias)
 
+        export_model: nn.Module = export_trunk
+        if float(sync_stay_bonus) > 0.0:
+            best_loaded["sync_stay_bonus"] = float(sync_stay_bonus)
+            torch.save(best_loaded, best_ckpt)
+            export_model = ConditionalSyncBufferGate(
+                export_trunk,
+                sync_stay_bonus=float(sync_stay_bonus),
+                arbitrate_rounds=3,
+                stay_detour_bias=float(stay_detour_bias),
+            ).eval()
+
         exp_metrics = export.export(
-            export_trunk,
+            export_model,
             name="micro",
             out=export_dir,
-            method=f"EXP-182 {regime} seed={seed} eps_min={eps_min} tau={tau}",
-            repro=f"python tools/run_idea018.py train-psro --regime {regime} --seed {seed}",
+            method=(
+                f"EXP-182 {regime} seed={seed} eps_min={eps_min} tau={tau} sync_stay_bonus={float(sync_stay_bonus):.2f}"
+                if float(sync_stay_bonus) > 0.0
+                else f"EXP-182 {regime} seed={seed} eps_min={eps_min} tau={tau}"
+            ),
+            repro=(
+                f"python tools/run_idea018.py train-psro --regime {regime} --seed {seed} --sync-stay-bonus {float(sync_stay_bonus)}"
+                if float(sync_stay_bonus) > 0.0
+                else f"python tools/run_idea018.py train-psro --regime {regime} --seed {seed}"
+            ),
             summary=f"EXP-182 ({regime}, seed={seed}) PSRO population-trained policy.",
             memory_flat_bytes=102400,
             memory_cell_bytes=1,
@@ -2477,6 +2500,7 @@ def train_exp182_regime(
             "train_opponents": opp_ids,
             "best_val_score_rate": best_val_score if best_val_score > -float("inf") else "缺失",
             "final_scheduler": scheduler.state_dict(),
+            "sync_stay_bonus": float(sync_stay_bonus),
             "export_dir": str(export_dir.resolve()),
             "export_metrics": exp_metrics,
             "tinybrains_check": verdict,

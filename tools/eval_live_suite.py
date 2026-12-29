@@ -361,7 +361,7 @@ def build_paired_live_schedule(
                     mid = f"h2h-2p-{b.map_id}-{cand_spec.name}-vs-{baseline_name}-f{flip}"
                     rows.append({
                         "id": mid,
-                        "seed": base_2p_h2h + idx_m * 10 + flip,
+                        "seed": base_2p_h2h + idx_m * 10,
                         "map": str(b.path),
                         "seat_count": 2,
                         "seats": [first.seat(0), second.seat(1)],

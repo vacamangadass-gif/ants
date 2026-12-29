@@ -625,3 +625,90 @@ def test_runner_terminal_reward_early_elimination_and_val_per_seat_opp_memory(tm
     # ep=8: ds=+3, d_ants=-2 (-0.04), win=+2.0 -> +4.96
     assert abs(t8.rewards[-1] - (3.0 - 0.04 + 2.0)) < 1e-6
     assert runner.recent_outcomes[opp_ids[1]] == [1.0]
+
+
+def test_train_psro_sync_stay_bonus_export_and_fusion_gate_parity(tmp_path):
+    import shutil
+    import run_fusion_gate
+    import run_idea018
+
+    assert run_idea018.build_parser().parse_args(["train-psro", "--regime", "fixed_pool", "--run-dir", "r", "--export-dir", "e"]).sync_stay_bonus == 0.0
+    assert run_idea018.build_parser().parse_args(["train-psro", "--regime", "fixed_pool", "--run-dir", "r", "--export-dir", "e", "--sync-stay-bonus", "1.5"]).sync_stay_bonus == 1.5
+    assert run_idea018.build_parser().parse_args(["run-stage2", "--sync-stay-bonus", "1.5"]).sync_stay_bonus == 1.5
+
+    manifest = pop.DEFAULT_RUNS_DIR / "exp181_opponent_manifest.json"
+    init_pt = pop.resolve_existing_path("runs/exp100/k4/best.pt")
+    maps_root = pop.DEFAULT_RUNS_DIR / "maps"
+    train_2p = next((maps_root / "train").glob("*-2p-*.json"))
+    val_2p = next((maps_root / "val").glob("*-2p-*.json"))
+
+    tr_dir = tmp_path / "maps_train"
+    va_dir = tmp_path / "maps_val"
+    tr_dir.mkdir()
+    va_dir.mkdir()
+    shutil.copy2(train_2p, tr_dir / train_2p.name)
+    shutil.copy2(val_2p, va_dir / val_2p.name)
+
+    run_dir = tmp_path / "sync_run"
+    exp_dir = tmp_path / "sync_export"
+    res = pop.train_exp182_regime(
+        regime="fixed_pool",
+        seed=101,
+        manifest_path=manifest,
+        train_maps_dir=tr_dir,
+        val_maps_dir=va_dir,
+        out_dir=run_dir,
+        export_dir=exp_dir,
+        init_weights=init_pt,
+        iters=1,
+        critic_warmup_iters=0,
+        rollout_steps=6,
+        waves=1,
+        matches_per_wave=1,
+        max_turns=40,
+        minibatch=16,
+        epochs=1,
+        lr=0.0,
+        stay_detour_bias=6.0,
+        stay_logit_bias=-0.75,
+        sync_stay_bonus=1.5,
+        device_name="cpu",
+        flock_gpu=False,
+        smoke=True,
+    )
+    assert res["sync_stay_bonus"] == 1.5
+    assert res["tinybrains_check"]["ok"] is True
+
+    best_ckpt = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=True)
+    assert best_ckpt["sync_stay_bonus"] == 1.5
+    assert "sync_kernel" not in best_ckpt["trunk"]
+    assert not any(k.startswith("base.") for k in best_ckpt["trunk"])
+
+    onnx_model = onnx.load(str(exp_dir / "model.onnx"))
+    init_names = {init.name for init in onnx_model.graph.initializer}
+    assert any(name.startswith("base.") for name in init_names)
+    assert sum(1 for n in onnx_model.graph.node if n.op_type == "Conv") == 7
+
+    loaded_pt = run_fusion_gate.load_pytorch_model_from_checkpoint(
+        run_dir / "best.pt",
+        stay_detour_bias=6.0,
+        stay_logit_bias=-0.75,
+        arbitrate_rounds=3,
+    )
+    assert isinstance(loaded_pt, pop.ConditionalSyncBufferGate)
+    assert loaded_pt.sync_stay_bonus == 1.5
+
+    parity = run_fusion_gate.run_three_backend_parity_check(
+        model_dir=exp_dir,
+        pt_checkpoint=run_dir / "best.pt",
+        stay_detour_bias=6.0,
+        stay_logit_bias=-0.75,
+        arbitrate_rounds=3,
+        out_dir=tmp_path / "parity_check",
+    )
+    assert parity["pass"] is True
+    assert parity["ant_steps_checked"] > 0
+    assert parity["ort_vs_tract_action_flips"] == 0
+    assert parity["pt_vs_ort_action_flips"] == 0
+    assert parity["pt_vs_tract_action_flips"] == 0
+    assert parity["pt_vs_ort_int8_mem_max_abs_diff"] == 0

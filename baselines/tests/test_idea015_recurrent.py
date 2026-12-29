@@ -748,3 +748,194 @@ class TestStage2CLIReadiness:
             assert info["val_loss_mean"] < 10.0, f"{vid} val_loss 异常: {info['val_loss_mean']}"
             assert info["pass_all_gates"] is True, f"{vid} 未通过门禁"
 
+    def test_variants_filter_skips_wavefront_and_writes_partial_summary(self):
+        env = _tinybrains_env()
+        prev_tmpdir = os.environ.get("TMPDIR")
+        prev_registry = os.environ.get("TINYBRAINS_REGISTRY")
+        os.environ["TINYBRAINS_REGISTRY"] = env["TINYBRAINS_REGISTRY"]
+        os.environ["TMPDIR"] = env["TMPDIR"]
+        run_idea015.ensure_runtime_env()
+
+        parsed = run_idea015.build_parser().parse_args(
+            ["--exp", "EXP-155", "--variants", "zero_mem_gppn_k6,where_2b_gppn_k4_ref"]
+        )
+        assert parsed.variants == "zero_mem_gppn_k6,where_2b_gppn_k4_ref"
+
+        work = SCRATCH_ROOT / "exp155_variants_filter_smoke"
+        if work.exists():
+            shutil.rmtree(work)
+        (work / "data").mkdir(parents=True, exist_ok=True)
+        (work / "models").mkdir(parents=True, exist_ok=True)
+        (work / "runs").mkdir(parents=True, exist_ok=True)
+        data_gz = work / "data" / "tiny_no_k.jsonl.gz"
+
+        header = {"kind": "teacher-rollout", "engine_digest": run_idea015.EXPECTED_DIGEST}
+        obs = {
+            "size": [24, 24],
+            "mine": [[4, 4], [5, 5]],
+            "foes": [[14, 14, 1]],
+            "food": [[4, 8]],
+            "hills": [[2, 2, 0], [18, 18, 1]],
+            "water": {"rle": [0, 24 * 24]},
+            "vis": {"rle": [1, 24 * 24]},
+            "ids": [1, 2],
+        }
+        try:
+            # 不写入 k=[ep, seat, turn]，若未提前跳过 wavefront 预计算则会立即触发 SystemExit
+            with gzip.open(data_gz, "wt", encoding="utf-8") as f:
+                f.write(json.dumps(header) + "\n")
+                for _ in range(6):
+                    f.write(json.dumps({"o": obs, "a": "EN"}, separators=(",", ":")) + "\n")
+
+            with pytest.raises(ValueError, match="未知变体 ID"):
+                run_idea015.run_stage2_experiment(
+                    exp_id="EXP-155",
+                    data_path=data_gz,
+                    seeds=[0],
+                    epochs=1,
+                    batch_size=4,
+                    lr=1e-3,
+                    bc_workers=0,
+                    use_gpu_lock=False,
+                    smoke=True,
+                    resume=False,
+                    eval_h2h=False,
+                    max_turns_eval=20,
+                    work_root=REPO_ROOT,
+                    runs_dir=work / "runs",
+                    models_root=work / "models",
+                    target_device="cpu",
+                    variants_filter=["unknown_variant_id"],
+                )
+
+            report = run_idea015.run_stage2_experiment(
+                exp_id="EXP-155",
+                data_path=data_gz,
+                seeds=[0],
+                epochs=1,
+                batch_size=4,
+                lr=1e-3,
+                bc_workers=0,
+                use_gpu_lock=False,
+                smoke=True,
+                resume=False,
+                eval_h2h=False,
+                max_turns_eval=20,
+                work_root=REPO_ROOT,
+                runs_dir=work / "runs",
+                models_root=work / "models",
+                target_device="cpu",
+                variants_filter=["zero_mem_gppn_k6"],
+            )
+            assert set(report["variants"].keys()) == {"zero_mem_gppn_k6"}
+            assert report["variants"]["zero_mem_gppn_k6"]["pass_all_gates"] is True
+            exp155_dir = work / "runs" / "exp155"
+            assert not (exp155_dir / "exp155_summary.json").exists()
+            partial_path = exp155_dir / "exp155_partial_summary_zero_mem_gppn_k6_s0.json"
+            assert partial_path.is_file()
+            assert set(json.loads(partial_path.read_text(encoding="utf-8"))["variants"].keys()) == {"zero_mem_gppn_k6"}
+        finally:
+            if prev_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = prev_tmpdir
+            if prev_registry is None:
+                os.environ.pop("TINYBRAINS_REGISTRY", None)
+            else:
+                os.environ["TINYBRAINS_REGISTRY"] = prev_registry
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_exp155_amp_bf16_one_step_and_onnx_export(self):
+        env = _tinybrains_env()
+        prev_tmpdir = os.environ.get("TMPDIR")
+        prev_registry = os.environ.get("TINYBRAINS_REGISTRY")
+        os.environ["TINYBRAINS_REGISTRY"] = env["TINYBRAINS_REGISTRY"]
+        os.environ["TMPDIR"] = env["TMPDIR"]
+        run_idea015.ensure_runtime_env()
+
+        assert run_idea015.build_parser().parse_args(["--exp", "EXP-155"]).amp == "none"
+        assert run_idea015.build_parser().parse_args(["--exp", "EXP-155", "--amp", "bf16"]).amp == "bf16"
+
+        work = SCRATCH_ROOT / "exp155_amp_bf16_smoke"
+        if work.exists():
+            shutil.rmtree(work)
+        (work / "data").mkdir(parents=True, exist_ok=True)
+        (work / "models").mkdir(parents=True, exist_ok=True)
+        (work / "runs").mkdir(parents=True, exist_ok=True)
+        data_gz = work / "data" / "tiny_amp.jsonl.gz"
+
+        header = {"kind": "teacher-rollout", "engine_digest": run_idea015.EXPECTED_DIGEST}
+        obs = {
+            "size": [24, 24],
+            "mine": [[4, 4], [5, 5]],
+            "foes": [[14, 14, 1]],
+            "food": [[4, 8]],
+            "hills": [[2, 2, 0], [18, 18, 1]],
+            "water": {"rle": [0, 24 * 24]},
+            "vis": {"rle": [1, 24 * 24]},
+            "ids": [1, 2],
+        }
+        try:
+            with gzip.open(data_gz, "wt", encoding="utf-8") as f:
+                f.write(json.dumps(header) + "\n")
+                for ep in range(4):
+                    for t in range(2):
+                        f.write(json.dumps({"o": obs, "k": [ep, 0, t], "a": "EN"}, separators=(",", ":")) + "\n")
+
+            targets = ["zero_mem_gppn_k6", "where_2b_gppn_k4_ref", "wf_6b_gppn_k4_ref"]
+            report = run_idea015.run_stage2_experiment(
+                exp_id="EXP-155",
+                data_path=data_gz,
+                seeds=[0],
+                epochs=1,
+                batch_size=4,
+                lr=1e-3,
+                bc_workers=0,
+                use_gpu_lock=False,
+                smoke=True,
+                resume=False,
+                eval_h2h=False,
+                max_turns_eval=20,
+                work_root=REPO_ROOT,
+                runs_dir=work / "runs",
+                models_root=work / "models",
+                target_device="cpu",
+                variants_filter=targets,
+                amp="bf16",
+            )
+            assert set(report["variants"].keys()) == set(targets)
+            for vid in targets:
+                info = report["variants"][vid]
+                assert np.isfinite(float(info["val_loss_mean"]))
+                assert info["pass_all_gates"] is True
+
+                hist = json.loads((work / "runs" / "exp155" / vid / "seed_0" / "history.json").read_text(encoding="utf-8"))
+                assert hist["amp"] == "bf16"
+                assert np.isfinite(float(hist["epochs"][0]["train_loss"]))
+                assert np.isfinite(float(hist["epochs"][0]["val_loss"]))
+                assert np.isfinite(float(hist["max_grad_norm"]))
+
+                ckpt = torch.load(work / "runs" / "exp155" / vid / "seed_0" / "best.pt", map_location="cpu", weights_only=True)
+                assert all(v.dtype == torch.float32 for v in ckpt["trunk"].values() if v.is_floating_point())
+
+                probe = json.loads((work / "models" / f"idea015_exp155_{vid}_s0" / "probe_summary.json").read_text(encoding="utf-8"))
+                assert probe["check_ok"] is True
+                assert probe["pass_all_gates"] is True
+                if vid == "zero_mem_gppn_k6":
+                    assert probe["pass_round_trip"] is True
+                    assert probe["memory_round_trip_failed"] == "缺失"
+                else:
+                    assert probe["memory_round_trip_failed"] == 0
+                assert probe["pytorch_ort_parity"]["max_mem_i8_diff"] == 0
+                assert np.isfinite(float(probe["pytorch_ort_parity"]["max_logit_diff"]))
+        finally:
+            if prev_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = prev_tmpdir
+            if prev_registry is None:
+                os.environ.pop("TINYBRAINS_REGISTRY", None)
+            else:
+                os.environ["TINYBRAINS_REGISTRY"] = prev_registry
+            shutil.rmtree(work, ignore_errors=True)
+

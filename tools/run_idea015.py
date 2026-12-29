@@ -824,8 +824,11 @@ def train_single_variant(
     arbitrate_rounds: int,
     resume: bool,
     target_device: str | torch.device | None = None,
+    amp: str = "none",
 ) -> dict[str, Any]:
     """训练单个 IDEA-015 变体种子，记录梯度范数尖峰统计并执行 ONNX 导出与三端一致性校验。"""
+    if amp not in ("none", "bf16"):
+        raise ValueError(f"不支持的 amp 模式: {amp!r}，可选 none/bf16")
     out_run_dir.mkdir(parents=True, exist_ok=True)
     best_pt = out_run_dir / "best.pt"
     hist_json = out_run_dir / "history.json"
@@ -842,6 +845,19 @@ def train_single_variant(
     rng = random.Random(seed)
     aug_rng = random.Random(seed + 1337)
     dev = torch.device(target_device) if target_device is not None else bc_mod.device()
+    if amp == "bf16" and dev.type not in ("cuda", "cpu"):
+        raise ValueError(f"amp='bf16' 仅支持 cuda 或 cpu 设备，当前为 {dev.type}")
+    amp_ctx = (
+        (lambda: torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16))
+        if amp == "bf16"
+        else nullcontext
+    )
+    # 部分 x86 CPU 上 oneDNN 不支持 bfloat16 反向传播，关闭 mkldnn 以使用 ATen 原生 bfloat16 算子
+    cpu_bf16_backend = (
+        (lambda: torch.backends.mkldnn.flags(enabled=False))
+        if (amp == "bf16" and dev.type == "cpu")
+        else nullcontext
+    )
 
     model = build_idea015_model(
         variant.cfg,
@@ -916,14 +932,16 @@ def train_single_variant(
             op_idx = aug_rng.randrange(len(bc_mod.D4_LABEL_MAPS))
             boards, mem, r, c, y = bc_mod.apply_d4_batch(boards, mem, r, c, y, op_idx)
 
-            policy = _forward_train_logits(model, boards, mem, variant.memory)
-            logits = bc_mod.ant_logits(policy, b, r, c).float()
-            per_ant = F.cross_entropy(logits, y, reduction="none")
-            w_f = w.float()
-            loss = (per_ant * w_f).sum() / w_f.sum().clamp(min=1e-12)
+            with cpu_bf16_backend():
+                with amp_ctx():
+                    policy = _forward_train_logits(model, boards, mem, variant.memory)
+                logits = bc_mod.ant_logits(policy, b, r, c).float()
+                per_ant = F.cross_entropy(logits, y, reduction="none")
+                w_f = w.float()
+                loss = (per_ant * w_f).sum() / w_f.sum().clamp(min=1e-12)
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
             pre_clip_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
             grad_norms.append(pre_clip_norm)
             total_opt_steps += 1
@@ -965,7 +983,9 @@ def train_single_variant(
                     c = c_cpu.to(dev)
                     y = y_cpu.to(dev)
                     w = w_cpu.to(dev)
-                    policy = _forward_train_logits(model, boards, mem, variant.memory)
+                    with cpu_bf16_backend():
+                        with amp_ctx():
+                            policy = _forward_train_logits(model, boards, mem, variant.memory)
                     logits = bc_mod.ant_logits(policy, b, r, c).float()
                     per_ant = F.cross_entropy(logits, y, reduction="none")
                     w_f = w.float()
@@ -1020,6 +1040,7 @@ def train_single_variant(
         "seed": seed,
         "cfg": variant.cfg,
         "memory": variant.memory,
+        "amp": amp,
         "best_val_loss": round(best_val, 6),
         "total_opt_steps": total_opt_steps,
         "grad_spike_threshold": grad_spike_threshold,
@@ -1211,8 +1232,12 @@ def run_stage2_experiment(
     runs_dir: Path | None = None,
     models_root: Path | None = None,
     target_device: str | torch.device | None = None,
+    variants_filter: list[str] | None = None,
+    amp: str = "none",
 ) -> dict[str, Any]:
     """执行指定 Stage 2 实验（EXP-151..EXP-155）的 3 种子训练、导出校验与统计汇总。"""
+    if amp not in ("none", "bf16"):
+        raise ValueError(f"不支持的 amp 模式: {amp!r}，可选 none/bf16")
     root, resolved_runs, resolved_models, lock_path = resolve_runtime_paths(
         work_root=work_root,
         runs_dir=runs_dir,
@@ -1229,6 +1254,16 @@ def run_stage2_experiment(
     exp_run_dir = resolved_runs / exp_key
     exp_run_dir.mkdir(parents=True, exist_ok=True)
     variants = get_experiment_variants(exp_id)
+    if variants_filter is not None:
+        requested = [str(v).strip() for v in variants_filter if str(v).strip()]
+        if not requested:
+            raise ValueError("variants_filter 不能为空")
+        known_ids = {v.variant_id for v in variants}
+        unknown_ids = [vid for vid in requested if vid not in known_ids]
+        if unknown_ids:
+            raise ValueError(f"[{exp_id}] 未知变体 ID: {unknown_ids}，可选: {sorted(known_ids)}")
+        req_set = set(requested)
+        variants = [v for v in variants if v.variant_id in req_set]
 
     rows = bc_mod.Rows(resolved_data)
     need_wf = any(v.memory == "wavefront" for v in variants)
@@ -1275,6 +1310,7 @@ def run_stage2_experiment(
                     arbitrate_rounds=3,
                     resume=resume,
                     target_device=target_device,
+                    amp=amp,
                 )
                 var_runs.append(res)
             results_by_variant[var.variant_id] = var_runs
@@ -1291,7 +1327,8 @@ def run_stage2_experiment(
         h2h_runs = []
         if eval_h2h and baseline_model_dir.exists():
             for r in runs:
-                mdir = Path(r["export"]["onnx_path"]).parent
+                # 跨主机同步后 probe_summary.json 内 onnx_path 仍保留训练主机路径，统一按本地 resolved_models 解析
+                mdir = resolved_models / f"idea015_{exp_key}_{vid}_s{r['seed']}"
                 if r["export"]["pass_all_gates"]:
                     h2h_res = eval_same_seed_h2h(
                         candidate_dir=mdir,
@@ -1323,8 +1360,17 @@ def run_stage2_experiment(
         "seeds": seeds,
         "variants": summary_variants,
     }
-    (exp_run_dir / f"{exp_key}_summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"[{exp_id}] 实验汇总已保存 -> {exp_run_dir / f'{exp_key}_summary.json'}")
+    if variants_filter is not None:
+        raw_tag = f"{'_'.join(v.variant_id for v in variants)}_s{'_'.join(str(s) for s in seeds)}"
+        if len(raw_tag) > 120:
+            tag = f"{raw_tag[:100]}_{hashlib.sha256(raw_tag.encode('utf-8')).hexdigest()[:8]}"
+        else:
+            tag = raw_tag
+        summary_path = exp_run_dir / f"{exp_key}_partial_summary_{tag}.json"
+    else:
+        summary_path = exp_run_dir / f"{exp_key}_summary.json"
+    summary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[{exp_id}] 实验汇总已保存 -> {summary_path}")
     return report
 
 
@@ -1341,12 +1387,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--runs-dir", type=Path, default=None, help="覆盖实验日志与中间结果目录")
     ap.add_argument("--models-root", type=Path, default=None, help="覆盖模型导出输出目录")
     ap.add_argument("--data", type=Path, default=None, help="训练数据集路径（缺省自动匹配 exp100_agg_k4 或 exp100_d0）")
+    ap.add_argument("--variants", default=None, help="逗号分隔的变体 ID 列表（缺省执行全部变体）")
     ap.add_argument("--seeds", default="0,1,2", help="逗号分隔的独立训练种子列表")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1.2e-3)
     ap.add_argument("--bc-workers", type=int, default=0)
     ap.add_argument("--device", default=None, help="显式指定训练设备（如 cpu/cuda）")
+    ap.add_argument("--amp", choices=["none", "bf16"], default="none", help="混合精度模式（默认 none；bf16 仅对前向卷积启用 autocast）")
     ap.add_argument("--no-gpu-lock", action="store_true", help="显式关闭本地 flock（仅 4090 或外层已持有锁时使用）")
     ap.add_argument("--smoke", action="store_true", help="轻量冒烟模式（仅截断样本数验证流水线连通性）")
     ap.add_argument("--resume", action="store_true", help="复用已完成检查点")
@@ -1363,6 +1411,11 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    variant_ids: list[str] | None = None
+    if args.variants is not None:
+        variant_ids = [v.strip() for v in args.variants.split(",") if v.strip()]
+        if not variant_ids:
+            raise ValueError("--variants 不能为空")
     use_lock = (args.profile == "local") and (not args.no_gpu_lock)
     batch_size = min(args.batch_size, 64) if args.profile == "local" else args.batch_size
     bc_workers = 0 if args.profile == "local" else args.bc_workers
@@ -1386,6 +1439,8 @@ def main(argv: list[str] | None = None) -> None:
         runs_dir=args.runs_dir,
         models_root=args.models_root,
         target_device=args.device,
+        variants_filter=variant_ids,
+        amp=args.amp,
     )
 
 

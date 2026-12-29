@@ -492,3 +492,92 @@ def test_stage2_cli_smoke_exp111_exp112(tmp_path: Path) -> None:
     assert res112["val_accuracy_by_mode"]["D"]["normal"] == res112["val_accuracy_by_mode"]["D"]["permute"]
     assert isinstance(res112["m29"], dict)
     assert res112["m29"]["m29_flip_rate"] == 0.0
+
+
+def test_exp111_bc_workers_prefetch_order_and_training_parity(tmp_path: Path) -> None:
+    import gzip
+    from tb_baselines.train import bc as bc_mod
+
+    assert run_idea011.build_parser().parse_args(["--mode", "exp111"]).bc_workers == 0
+    assert run_idea011.build_parser().parse_args(["--mode", "exp111", "--bc-workers", "2"]).bc_workers == 2
+
+    data_gz = tmp_path / "tiny_idea011.jsonl.gz"
+    header = {"kind": "teacher-rollout", "engine_digest": EXPECTED_ENGINE_DIGEST}
+    obs_base = _make_obs(
+        rows=24,
+        cols=24,
+        mine=[[6, 6], [8, 9]],
+        foes=[[14, 14, 1], [16, 15, 2]],
+        food=[[6, 8]],
+        hills=[[2, 2, 0], [18, 18, 1]],
+    )
+    with gzip.open(data_gz, "wt", encoding="utf-8") as f:
+        f.write(json.dumps(header) + "\n")
+        for ep in range(6):
+            for t in range(3):
+                act = "EN" if (ep + t) % 2 == 0 else "SW"
+                f.write(json.dumps({"o": obs_base, "k": [ep, 0, t], "a": act}, separators=(",", ":")) + "\n")
+
+    rows = bc_mod.Rows(data_gz)
+    model_cpu = build_idea011_model(use_fcross=True, channels=40, blocks=3).eval()
+    rows.wavefront_planes = int(getattr(model_cpu, "memory_planes", WAVEFRONT_N_MEMORY))
+    rows.wavefront_mem_zlib = bc_mod.precompute_wavefront_memory(rows, model_cpu.step_memory_i8, rows.wavefront_planes)
+    del model_cpu
+
+    chunks = bc_mod.batches(rows, list(range(len(rows))), 4, random.Random(7), shuffle=True)
+    seq_batches = [
+        run_idea011._prepare_idea011_batch(rows, ch, use_fcross=True, board_balance="sqrt")
+        for ch in chunks
+    ]
+    pre_batches = list(
+        run_idea011._prefetched_idea011_batches(
+            rows,
+            chunks,
+            use_fcross=True,
+            board_balance="sqrt",
+            workers=2,
+            prefetch=3,
+        )
+    )
+    assert len(seq_batches) == len(pre_batches)
+    for sb, pb in zip(seq_batches, pre_batches):
+        for t_seq, t_pre in zip(sb, pb):
+            assert torch.equal(t_seq, t_pre)
+
+    out0 = tmp_path / "run_w0"
+    out2 = tmp_path / "run_w2"
+    pt0 = run_idea011._train_idea011_bc_model(
+        data_path=data_gz,
+        out_dir=out0,
+        use_fcross=True,
+        epochs=2,
+        batch_size=4,
+        lr=1e-3,
+        seed=20261227,
+        device_pref="cpu",
+        bc_workers=0,
+    )
+    pt2 = run_idea011._train_idea011_bc_model(
+        data_path=data_gz,
+        out_dir=out2,
+        use_fcross=True,
+        epochs=2,
+        batch_size=4,
+        lr=1e-3,
+        seed=20261227,
+        device_pref="cpu",
+        bc_workers=2,
+    )
+    h0 = json.loads((out0 / "history.json").read_text(encoding="utf-8"))
+    h2 = json.loads((out2 / "history.json").read_text(encoding="utf-8"))
+    assert h0["bc_workers"] == 0
+    assert h2["bc_workers"] == 2
+    for ep0, ep2 in zip(h0["epochs"], h2["epochs"]):
+        assert abs(ep0["train_loss"] - ep2["train_loss"]) < 1e-6
+        assert abs(ep0["val_loss"] - ep2["val_loss"]) < 1e-6
+
+    sd0 = torch.load(pt0, map_location="cpu", weights_only=True)["trunk"]
+    sd2 = torch.load(pt2, map_location="cpu", weights_only=True)["trunk"]
+    assert set(sd0.keys()) == set(sd2.keys())
+    for k in sd0:
+        assert torch.allclose(sd0[k], sd2[k], atol=1e-6)

@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import gzip
@@ -628,6 +629,49 @@ def _prepare_idea011_batch(
     )
 
 
+def _prefetched_idea011_batches(
+    rows: bc.Rows,
+    chunks: list[list[int]],
+    use_fcross: bool,
+    board_balance: str,
+    workers: int,
+    prefetch: int | None = None,
+):
+    """按 chunks 原顺序使用有界线程池队列预取 IDEA-011 批次张量。"""
+    if not chunks:
+        return
+    cap = max(1, int(prefetch if prefetch is not None else max(4, workers * 2)))
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+        q: deque = deque()
+        it = iter(chunks)
+        for _ in range(min(cap, len(chunks))):
+            ch = next(it, None)
+            if ch is not None:
+                q.append(
+                    pool.submit(
+                        _prepare_idea011_batch,
+                        rows,
+                        ch,
+                        use_fcross=use_fcross,
+                        board_balance=board_balance,
+                    )
+                )
+        while q:
+            fut = q.popleft()
+            nxt = next(it, None)
+            if nxt is not None:
+                q.append(
+                    pool.submit(
+                        _prepare_idea011_batch,
+                        rows,
+                        nxt,
+                        use_fcross=use_fcross,
+                        board_balance=board_balance,
+                    )
+                )
+            yield fut.result()
+
+
 def _train_idea011_bc_model(
     data_path: Path,
     out_dir: Path,
@@ -641,9 +685,12 @@ def _train_idea011_bc_model(
     board_balance: str = "sqrt",
     ema_decay: float = 0.999,
     device_pref: str = "auto",
+    bc_workers: int = 0,
 ) -> Path:
     if batch_size > 64:
         raise ValueError(f"单卡安全上限约束 batch_size <= 64，实际为 {batch_size}")
+    if int(bc_workers) < 0:
+        raise ValueError(f"bc_workers 必须 >= 0，实际为 {bc_workers}")
     out_dir.mkdir(parents=True, exist_ok=True)
     best_pt = out_dir / "best.pt"
     history_json = out_dir / "history.json"
@@ -697,10 +744,21 @@ def _train_idea011_bc_model(
         model.train(True)
         chunks = bc.batches(rows, train_idx, batch_size, rng, shuffle=True)
         tot_loss, tot_w, tot_corr, tot_n = 0.0, 0.0, 0, 0
-        for ch in chunks:
-            b_cpu, m_cpu, bi_cpu, r_cpu, c_cpu, y_cpu, w_cpu = _prepare_idea011_batch(
-                rows, ch, use_fcross=use_fcross, board_balance=board_balance
+        train_iter = (
+            _prefetched_idea011_batches(
+                rows,
+                chunks,
+                use_fcross=use_fcross,
+                board_balance=board_balance,
+                workers=int(bc_workers),
             )
+            if int(bc_workers) > 0
+            else (
+                _prepare_idea011_batch(rows, ch, use_fcross=use_fcross, board_balance=board_balance)
+                for ch in chunks
+            )
+        )
+        for b_cpu, m_cpu, bi_cpu, r_cpu, c_cpu, y_cpu, w_cpu in train_iter:
             if y_cpu.numel() == 0:
                 continue
             boards = b_cpu.to(dev)
@@ -738,10 +796,21 @@ def _train_idea011_bc_model(
             ctx_m = ema.average_scope(model) if ema is not None else contextlib.nullcontext()
             with ctx_m, torch.no_grad():
                 v_loss, v_w, v_corr = 0.0, 0.0, 0
-                for ch in val_chunks:
-                    b_cpu, m_cpu, bi_cpu, r_cpu, c_cpu, y_cpu, w_cpu = _prepare_idea011_batch(
-                        rows, ch, use_fcross=use_fcross, board_balance=board_balance
+                val_iter = (
+                    _prefetched_idea011_batches(
+                        rows,
+                        val_chunks,
+                        use_fcross=use_fcross,
+                        board_balance=board_balance,
+                        workers=int(bc_workers),
                     )
+                    if int(bc_workers) > 0
+                    else (
+                        _prepare_idea011_batch(rows, ch, use_fcross=use_fcross, board_balance=board_balance)
+                        for ch in val_chunks
+                    )
+                )
+                for b_cpu, m_cpu, bi_cpu, r_cpu, c_cpu, y_cpu, w_cpu in val_iter:
                     if y_cpu.numel() == 0:
                         continue
                     policy = model.forward_raw(b_cpu.to(dev), m_cpu.to(dev))[0]
@@ -787,7 +856,7 @@ def _train_idea011_bc_model(
                 "seed": seed,
                 "epochs": history,
                 "device": dev.type,
-                "bc_workers": 0,
+                "bc_workers": int(bc_workers),
                 "batch_size": batch_size,
             },
             indent=2,
@@ -837,6 +906,7 @@ def cmd_exp111(args: argparse.Namespace) -> dict[str, Any]:
                     lr=float(args.lr),
                     seed=int(s),
                     device_pref=args.device,
+                    bc_workers=int(args.bc_workers),
                 )
                 model_dir = Path(args.models_root) / model_name_dir
                 m_loaded = build_idea011_model(use_fcross=gs["use_fcross"], channels=40, blocks=3)
@@ -1052,6 +1122,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=20261227)
     ap.add_argument("--epochs", type=int, default=12)
     ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--bc-workers", type=int, default=0, help="数据批次预取线程数（默认 0）")
     ap.add_argument("--lr", type=float, default=1.0e-3)
     ap.add_argument("--hill-lead", type=int, default=8)
     ap.add_argument("--max-rows", type=int, default=None)

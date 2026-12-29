@@ -702,7 +702,7 @@ class TestEvalLiveSuite:
         assert agg["hostile_collision_rate"] == exp_h_rate
         assert agg["mean_turn_infer_ms"] > 0.0
 
-    # 验证大轮次与多对手场景下配对对局随机种子严格不重叠
+    # 验证大轮次与多对手场景下配对对局随机种子严格不重叠，且同图 H2H 换座共享同一种子
     def test_seed_schedule_non_overlapping_for_large_trials(self) -> None:
         models_root = _resolve_models_root()
         base = eval_live_suite.load_model_spec(models_root / "exp033")
@@ -727,13 +727,18 @@ class TestEvalLiveSuite:
         )
         rows_by_id = {r["id"]: r for r in rows}
         seeds_paired = {mt["trial_key"]: rows_by_id[mt["match_id"]]["seed"] for mt in trial_meta}
-        seeds_h2h = {
-            (hm["map_id"], hm["candidate_seat"]): rows_by_id[hm["match_id"]]["seed"]
-            for hm in h2h_meta
-        }
+        h2h_by_pair: dict[tuple[str, str, str], dict[int, int]] = {}
+        for hm in h2h_meta:
+            key = (hm["map_id"], hm["candidate"], hm["baseline"])
+            h2h_by_pair.setdefault(key, {})[int(hm["candidate_seat"])] = int(rows_by_id[hm["match_id"]]["seed"])
+        seeds_h2h_by_map: dict[str, int] = {}
+        for (map_id, _cand_name, _base_name), seat_seeds in h2h_by_pair.items():
+            assert set(seat_seeds.keys()) == {0, 1}
+            assert seat_seeds[0] == seat_seeds[1]
+            seeds_h2h_by_map[map_id] = seat_seeds[0]
         assert len(set(seeds_paired.values())) == len(seeds_paired)
-        assert len(set(seeds_h2h.values())) == len(seeds_h2h)
-        assert set(seeds_paired.values()).isdisjoint(set(seeds_h2h.values()))
+        assert len(set(seeds_h2h_by_map.values())) == len(seeds_h2h_by_map)
+        assert set(seeds_paired.values()).isdisjoint(set(seeds_h2h_by_map.values()))
 
     # 验证重复候选名称与缺少 --include-h2h 的 --require-h2h-win 立即快速失败
     def test_duplicate_candidate_and_h2h_flag_fast_fail(self, tmp_path: Path) -> None:
