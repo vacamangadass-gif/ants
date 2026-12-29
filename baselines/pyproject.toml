@@ -9,6 +9,7 @@ dependencies = [
     # 仅用于计算图手术（graph surgery）：export.py 中的 fp16 初始化器重写。此处绝不运行计算图 ——
     # 由 `tinybrains check` 通过与集群完全相同的 datalogic 和 tract 运行，这防止了本仓库对其自身模型的行为产生第二种主观臆测。
     "onnx>=1.16",
+    "trueskill>=0.4.5",
 ]
 
 [project.optional-dependencies]
